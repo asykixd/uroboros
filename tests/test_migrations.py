@@ -41,6 +41,8 @@ def test_unversioned_db_starts_from_zero(db, monkeypatch):
 
 def test_failed_migration_resumes_from_where_it_stopped(db, monkeypatch):
     def broken(d):
+        d.set(MAIN_OWNER, "prefix", "?")
+        d.set(MAIN_OWNER, "partial", True)
         raise RuntimeError("boom")
 
     monkeypatch.setattr(migrations, "MIGRATIONS", [lambda d: None, broken])
@@ -49,6 +51,8 @@ def test_failed_migration_resumes_from_where_it_stopped(db, monkeypatch):
     with pytest.raises(RuntimeError):
         migrations.migrate(db)
     assert db.get(MAIN_OWNER, migrations.SCHEMA_KEY) == 1
+    assert db.get(MAIN_OWNER, "prefix") == "!"
+    assert db.get(MAIN_OWNER, "partial") is None
 
 
 def test_newer_db_is_left_alone(db):
@@ -60,14 +64,14 @@ def test_newer_db_is_left_alone(db):
 def test_restored_old_backup_is_migrated(db, tmp_path, monkeypatch):
     source = Database(":memory:")
     source.set(MAIN_OWNER, "prefix", "!")  # backup from before schema versioning
-    data = backup.create(source, tmp_path / "src")
+    data = backup.create(source, tmp_path / "src", full=True)
     source.close()
 
     calls = []
     monkeypatch.setattr(migrations, "MIGRATIONS", [lambda d: calls.append("v1"), lambda d: calls.append("v2")])
     monkeypatch.setattr(migrations, "LATEST", 2)
     migrations.migrate(db)
-    backup.restore(data, db, tmp_path / "modules")
+    backup.restore(data, db, tmp_path / "modules", full=True)
 
     # After .restore the bot restarts: a new Database on the same file, migrated at startup.
     restored = Database(":memory:")

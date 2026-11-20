@@ -4,8 +4,9 @@ import time
 from dataclasses import dataclass, field
 
 from uroboros import Module, command, download, github, scan, utils
+from uroboros.database import LOADER_OWNER
 from uroboros.errors import InlineError
-from uroboros.loader import LoadError, same_module_url
+from uroboros.loader import LoadError, check_packages, parse_requires, same_module_url, source_hash
 
 MAX_SIZE = download.MAX_SIZE
 SEARCH_CACHE = 600
@@ -13,6 +14,10 @@ SEARCH_LIMIT = 30
 DEFAULT_REPOS = ("asykixd/uroboros-modules",)  # official modules: connected until the user removes them
 DIFF_LINES = 40  # diff lines per module
 DIFF_BUDGET = 2500  # diff characters for the whole message: it must fit into 4096 with everything else
+DEPENDENCY_DEPTH = 8
+DEPENDENCY_COUNT = 32
+DEPENDENCY_BYTES = 8 * 1024 * 1024
+DEPENDENCY_TIMEOUT = 60
 
 
 @dataclass
@@ -35,19 +40,29 @@ class Candidate:
 async def resolve_deps(loader, candidate, strings):
     """Downloads missing modules from ``# requires_module:`` (and their dependencies); a cycle is an error."""
     ordered, seen = [], []
+    size = len(candidate.source.encode("utf-8"))
 
     async def visit(current, path):
+        nonlocal size
         for url in loader.missing_modules(current.source):
             if any(same_module_url(url, step) for step in path):
                 raise LoadError(strings("cycle", chain=" → ".join([*path, url])))
             if any(same_module_url(url, done) for done in seen):
                 continue
+            if len(path) >= DEPENDENCY_DEPTH or len(seen) >= DEPENDENCY_COUNT:
+                raise LoadError("Превышен предел глубины или количества зависимостей")
             seen.append(url)
             dep = await fetch_candidate(url)
+            size += len(dep.source.encode("utf-8"))
+            if size > DEPENDENCY_BYTES:
+                raise LoadError("Превышен суммарный размер исходников зависимостей")
             await visit(dep, [*path, url])
             ordered.append(dep)
 
-    await visit(candidate, [candidate.origin])
+    try:
+        await asyncio.wait_for(visit(candidate, [candidate.origin]), DEPENDENCY_TIMEOUT)
+    except asyncio.TimeoutError as error:
+        raise LoadError("Истёк срок загрузки зависимостей") from error
     candidate.deps = ordered
     return candidate
 
@@ -140,7 +155,9 @@ class Loader(Module):
         "harmful_hint": "💡 <i>Install only if you trust the author and understand why the module needs this</i>",
         "install_anyway": "⚠️ Install anyway",
         "install_question": "📦 <b>Install the module?</b>",
-        "install_hint": "💡 <i>{source} The module gets full access to the account — install only ones you trust</i>",
+        "install_hint": "💡 <i>{source}</i>",
+        "publisher_unknown": "👤 Publisher identity unverified",
+        "commit_unknown": "📍 Source commit not pinned",
         "first_from_repo": "The first module from the {repo} repo: further ones from it install without asking.",
         "not_connected_source": "The source isn't a connected repo.",
         "verified": "🔏 Matches the repo's <code>{manifest}</code>",
@@ -242,9 +259,9 @@ class Loader(Module):
         "harmful_hint": "💡 <i>Устанавливайте, только если доверяете автору и понимаете, зачем модулю это нужно</i>",
         "install_anyway": "⚠️ Установить всё равно",
         "install_question": "📦 <b>Установить модуль?</b>",
-        "install_hint": (
-            "💡 <i>{source} Модуль получит полный доступ к аккаунту — ставьте только те, которым доверяете</i>"
-        ),
+        "install_hint": "💡 <i>{source}</i>",
+        "publisher_unknown": "👤 Личность издателя не подтверждена",
+        "commit_unknown": "📍 Источник без закреплённого коммита",
         "first_from_repo": "Первый модуль из репозитория {repo}: следующие из него будут ставиться без вопроса.",
         "not_connected_source": "Источник не из подключённых репозиториев.",
         "verified": "🔏 Совпадает с <code>{manifest}</code> репозитория",
@@ -327,7 +344,15 @@ class Loader(Module):
     def _auto_install(self, candidate):
         """Installs without asking: from a connected repo the user already approved, and no dangerous code."""
         repo = self._connected_repo(candidate.origin)
-        return bool(repo and self._approved(repo) and not candidate.report.dangerous)
+        if not repo or not candidate.pin or not self._approved(repo) or candidate.report.dangerous:
+            return False
+        hashes = self.db.raw.get(LOADER_OWNER, "hashes", {})
+        digest = source_hash(candidate.source)
+        return all(
+            hashes.get(stem) == digest
+            for stem, origin in self.loader.installed().items()
+            if same_module_url(origin, candidate.origin)
+        )
 
     def _approve(self, origin):
         repo = self._connected_repo(origin)
@@ -476,11 +501,17 @@ class Loader(Module):
         ``repo``: the module comes from this connected repo, but nothing from it was installed before.
         """
         report = candidate.report
-        info = [self.strings("source", origin=candidate.origin)]
+        info = [
+            self.strings("source", origin=candidate.origin),
+            f"🔏 SHA-256 <code>{source_hash(candidate.source)}</code>",
+        ]
         if candidate.pin:
             info.append(self.strings("commit", commit=utils.Html(commit_html(candidate.pin))))
+        elif github.split_raw(candidate.origin) is not None:
+            info.append(self.strings("commit_unknown"))
         if candidate.verified:
             info.append(self.strings("verified", manifest=github.MANIFEST))
+        info.append(self.strings("publisher_unknown"))
         if report.declared is not None:
             names = scan.permission_names(report.declared) or self.strings("not_needed")
             info.append(self.strings("permissions", names=utils.Html(names)))
@@ -489,6 +520,11 @@ class Loader(Module):
         info.append(self.strings("lines", count=len(candidate.source.splitlines())))
         if candidate.deps:
             info.append(self.strings("deps", count=len(candidate.deps)))
+        for item in candidate.everything:
+            requirements = parse_requires(item.source)
+            if requirements:
+                spec = utils.escape_html(" ".join(requirements))
+                info.append(f"📦 {utils.escape_html(item.origin)} · <code>{spec}</code>")
         details = findings_text(report, self.strings) + deps_text(candidate.deps, self.strings)
         if any(c.report.dangerous for c in candidate.everything):
             text = utils.card(self.strings("harmful"), info) + details + "\n" + self.strings("harmful_hint")
@@ -503,7 +539,8 @@ class Loader(Module):
             )
             button = self.strings("install")
         if self.inline.available:
-            buttons = [[{"text": button, "callback": self._install_confirmed, "args": (candidate,)}, self._cancel]]
+            confirm = self.inline._confirm_button(message, button, self._install_confirmed, (candidate,))
+            buttons = [[confirm, self._cancel]]
             try:
                 await self.inline.form(message, text, buttons)
                 return
@@ -536,9 +573,14 @@ class Loader(Module):
 
     async def _install_all(self, candidate, *, force):
         """Dependencies first, then the module: the core won't install a module before them."""
-        instances = []
-        for item in candidate.everything:
-            instances += await self.loader.install(item.source, item.origin, force=force, pin=item.pin)
+        items = candidate.everything
+        for item in items:
+            if not self.loader.isolated(item.source):
+                check_packages(item.source)
+        instances = await self.loader.install_many(
+            [(item.source, item.origin, item.pin) for item in items], force=force
+        )
+        for item in items:
             self._approve(item.origin)
         return instances
 
@@ -605,10 +647,9 @@ class Loader(Module):
         if self.inline.available:
             button = self.strings("update_anyway") if dangerous else self.strings("update")
             args = (updates, lines, failed)
+            confirm = self.inline._confirm_button(message, button, self._uplm_confirmed, args)
             try:
-                await self.inline.form(
-                    message, text, [[{"text": button, "callback": self._uplm_confirmed, "args": args}, self._cancel]]
-                )
+                await self.inline.form(message, text, [[confirm, self._cancel]])
                 return
             except InlineError:
                 pass  # e.g. inline bots are banned in this chat: confirm with a command
@@ -647,13 +688,13 @@ class Loader(Module):
         lines = list(lines)
         for update in updates:
             new = update.candidate
-            if update.lib:
-                errors = await self.loader.update_lib(new.origin, new.source, new.pin)
-                failed = failed or bool(errors)
-                lines.append(self.strings("lib_updated", label=utils.Html(update.label), stat=update.stat))
-                lines += [self.strings("lib_broke", stem=stem, error=error) for stem, error in errors.items()]
-                continue
             try:
+                if update.lib:
+                    errors = await self.loader.update_lib(new.origin, new.source, new.pin)
+                    failed = failed or bool(errors)
+                    lines.append(self.strings("lib_updated", label=utils.Html(update.label), stat=update.stat))
+                    lines += [self.strings("lib_broke", stem=stem, error=error) for stem, error in errors.items()]
+                    continue
                 await self.loader.install(new.source, new.origin, force=True, pin=new.pin)
             except LoadError as e:
                 failed = True

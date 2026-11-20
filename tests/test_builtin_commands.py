@@ -89,7 +89,11 @@ def test_dlm_asks_before_first_install_from_connected_repo(builtin_loader, monke
 
     assert run_command(loader, ".dlm -f demo").startswith("✅")
     asyncio.run(loader.uninstall("Demo"))
-    assert run_command(loader, ".dlm demo").startswith("✅")  # the repo is approved now
+    assert "Установить модуль?" in run_command(loader, ".dlm demo")
+    from uroboros import github
+
+    monkeypatch.setattr(github, "resolve_commit", lambda repo, ref: "1" * 40)
+    assert run_command(loader, ".dlm demo").startswith("✅")
     asyncio.run(loader.uninstall("Demo"))
 
     run_command(loader, ".delrepo someone/mods")
@@ -180,6 +184,8 @@ def test_dlm_and_uplm_pin_github_commit(builtin_loader, monkeypatch):
     assert loader.pins()["demo"] == f"{base}/{sha1}/demo.py"
 
     state["sha"] = sha2
+    text = run_command(loader, ".dlm someone/mods/demo")
+    assert "Установить модуль?" in text and "SHA-256" in text and loader.pins()["demo"] == f"{base}/{sha1}/demo.py"
     text = run_command(loader, ".uplm demo")
     assert f'📌 <a href="https://github.com/someone/mods/commit/{sha2}">2222222</a>' in text
     run_command(loader, ".uplm -f demo")

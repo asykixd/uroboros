@@ -1,11 +1,13 @@
 import asyncio
+import hashlib
 import json
 import sys
 
 import pytest
 from conftest import FakeMessage
 
-from uroboros import healthcheck, main, updater, utils
+from uroboros import healthcheck, main, service_state, updater, utils
+from uroboros.database import MAIN_OWNER, Database
 
 SHA = "a" * 40
 
@@ -30,9 +32,29 @@ def test_confirm_keeps_new_version(tmp_path):
     assert not healthcheck.is_pending(tmp_path) and healthcheck.begin(tmp_path) is None
 
 
+def test_rollback_restores_pre_migration_database(tmp_path, ran):
+    path = tmp_path / "uroboros.db"
+    db = Database(path)
+    db.set(MAIN_OWNER, "schema", 1)
+    db.set(MAIN_OWNER, "prefix", "!")
+    healthcheck.arm(tmp_path, updater.Rollback("git", SHA), "1", "2")
+    pending = healthcheck.begin(tmp_path)
+    healthcheck.snapshot_database(tmp_path, db)
+    db.set(MAIN_OWNER, "schema", 2)
+    db.set(MAIN_OWNER, "prefix", "?")
+    healthcheck.snapshot_database(tmp_path, db)
+    db.close()
+
+    assert healthcheck.rollback(tmp_path, pending, "migration error")
+    restored = Database(path)
+    assert restored.get(MAIN_OWNER, "schema") == 1
+    assert restored.get(MAIN_OWNER, "prefix") == "!"
+    assert not (service_state.directory(tmp_path) / healthcheck._DB_SNAPSHOT).exists()
+
+
 def test_confirm_without_system_module_is_unhealthy(tmp_path):
     healthcheck.confirm(tmp_path, healthy=False)  # no update pending: nothing to check
-    healthcheck.arm(tmp_path, updater.Rollback("git", "master"), "1.0.0", "dev 1.1.0-dev")
+    healthcheck.arm(tmp_path, updater.Rollback("git", SHA, branch="master"), "1.0.0", "dev 1.1.0-dev")
     with pytest.raises(healthcheck.UnhealthyError):
         healthcheck.confirm(tmp_path, healthy=False)
     assert healthcheck.is_pending(tmp_path)
@@ -49,21 +71,45 @@ def test_marker_never_holds_commands(tmp_path):
     assert healthcheck.begin(tmp_path) is None
 
 
+def test_modified_authenticated_marker_never_runs_rollback(tmp_path, ran):
+    healthcheck.arm(tmp_path, updater.Rollback("git", SHA), "1.0.0", "origin/master")
+    marker = service_state.directory(tmp_path) / healthcheck.MARKER
+    state = json.loads(marker.read_text("utf-8"))
+    state["record"]["rollback"]["ref"] = "b" * 40
+    marker.write_text(json.dumps(state), "utf-8")
+    assert healthcheck.begin(tmp_path) is None and not ran
+
+
+def test_modified_rollback_wheel_never_runs_pip(tmp_path, ran, monkeypatch):
+    target = old_wheel(tmp_path, monkeypatch)
+    healthcheck.arm(tmp_path, target, "1.0.0", "PyPI 1.1.0")
+    pending = healthcheck.begin(tmp_path)
+    wheel = updater.rollback_wheel(tmp_path, target)
+    wheel.write_bytes(b"modified build")
+    assert not healthcheck.rollback(tmp_path, pending, "boom") and not ran
+
+
 def test_git_rollback_steps(tmp_path, ran):
-    pending = healthcheck.Pending(updater.Rollback("git", SHA), "1.0.0", "origin/master")
+    healthcheck.arm(tmp_path, updater.Rollback("git", SHA), "1.0.0", "origin/master")
+    pending = healthcheck.begin(tmp_path)
     assert healthcheck.rollback(tmp_path, pending, "boom")
-    assert ran[0][-3:] == ("reset", "--keep", SHA) and ran[1][:3] == (sys.executable, "-m", "pip")
+    assert len(ran) == 1 and ran[0][-3:] == ("reset", "--keep", SHA)
 
     ran.clear()
-    pending = healthcheck.Pending(updater.Rollback("git", "master"), "1.0.0", "dev")
+    healthcheck.arm(tmp_path, updater.Rollback("git", SHA, branch="master"), "1.0.0", "dev")
+    pending = healthcheck.begin(tmp_path)
     healthcheck.rollback(tmp_path, pending, "boom")
-    assert ran[0][-2:] == ("switch", "master")
+    assert ran[0][-3:] == ("switch", "--no-guess", "master")
 
 
-def test_pip_rollback_steps_and_notice(tmp_path, ran):
-    pending = healthcheck.Pending(updater.Rollback("pip", "uroboros-userbot==1.0.0"), "1.0.0", "PyPI 1.1.0")
+def test_pip_rollback_steps_and_notice(tmp_path, ran, monkeypatch):
+    target = old_wheel(tmp_path, monkeypatch)
+    wheel = updater.rollback_wheel(tmp_path, target)
+    healthcheck.arm(tmp_path, target, "1.0.0", "PyPI 1.1.0")
+    pending = healthcheck.begin(tmp_path)
     assert healthcheck.rollback(tmp_path, pending, "RuntimeError: boom")
-    assert ran == [updater._pip_steps("uroboros-userbot==1.0.0")[0]]
+    assert len(ran) == 1 and ran[0][-1] == str(wheel) and "--no-index" in ran[0] and "--no-deps" in ran[0]
+    assert not wheel.exists()
     notice = healthcheck.take_notice(tmp_path)
     assert notice["ok"] and notice["previous"] == "1.0.0" and "boom" in notice["reason"]
     assert healthcheck.take_notice(tmp_path) is None
@@ -179,7 +225,8 @@ def test_update_arms_health_check(builtin_loader, monkeypatch):
 
     system.restart = fake_restart
 
-    async def install(update):
+    async def install(update, *, data_dir):
+        assert data_dir == builtin_loader.modules_dir.parent
         return updater.Rollback("git", SHA)
 
     monkeypatch.setattr(updater, "install", install)
@@ -190,10 +237,11 @@ def test_update_arms_health_check(builtin_loader, monkeypatch):
     assert restarted and pending.rollback.ref == SHA and pending.target == "origin/master"
 
 
-def test_rollback_is_reported_after_restart(builtin_loader, ran):
+def test_rollback_is_reported_after_restart(builtin_loader, ran, monkeypatch):
     system = builtin_loader.get_module("system")
     data_dir = builtin_loader.modules_dir.parent
-    pending = healthcheck.Pending(updater.Rollback("pip", "uroboros-userbot==1.0.0"), "1.0.0", "PyPI 1.1.0")
+    healthcheck.arm(data_dir, old_wheel(data_dir, monkeypatch), "1.0.0", "PyPI 1.1.0")
+    pending = healthcheck.begin(data_dir)
     healthcheck.rollback(data_dir, pending, "RuntimeError: boom")
     sent = []
 
@@ -207,3 +255,20 @@ def test_rollback_is_reported_after_restart(builtin_loader, ran):
     assert chat == "me" and "Обновление откачено" in text and "1.0.0" in text and "boom" in text
     asyncio.run(system.on_load())
     assert len(sent) == 1
+
+
+@pytest.fixture(autouse=True)
+def installation(monkeypatch):
+    monkeypatch.setattr(healthcheck, "_identity", lambda kind: f"local:{kind}:new-version")
+    monkeypatch.setattr(healthcheck, "_git_output", lambda *args: SHA)
+
+
+def old_wheel(data_dir, monkeypatch):
+    name = "uroboros_userbot-1.0.0-py3-none-any.whl"
+    content = b"previous build"
+    digest = hashlib.sha256(content).hexdigest()
+    root = service_state.directory(data_dir) / digest
+    root.mkdir(parents=True)
+    (root / name).write_bytes(content)
+    monkeypatch.setattr(updater, "restore_pip_origin", lambda ref: None)
+    return updater.Rollback("pip", "uroboros-userbot==1.0.0", wheel=name, digest=digest)

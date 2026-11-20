@@ -94,10 +94,12 @@ def test_session_is_hidden_from_module_code(env):
     assert call(loader, "demo", "session") is client.session
 
 
-def test_confirmed_dangerous_install_is_trusted(builtin_loader):
+def test_confirming_install_and_disabling_guard_are_separate(builtin_loader):
     loader = builtin_loader
     dangerous = MODULE.replace("return self.client.session", "return self.client.session.save()")
     asyncio.run(loader.install(dangerous, "https://example.com/demo.py", force=True))
+    assert not loader.guard.trusted()
+    loader.guard.set_trusted("demo", True)
     assert loader.guard.trusted() == {"demo"}
     asyncio.run(loader.install(MODULE, "https://example.com/demo.py"))
     assert loader.guard.trusted() == set()
@@ -162,4 +164,5 @@ def test_module_top_level_code_is_restricted(env):
         asyncio.run(loader.load_source(init, origin="https://example.com/demo.py", stem="demo"))
 
     loader.guard.set_trusted("demo", True)
-    asyncio.run(loader.load_source(source, origin="https://example.com/demo.py", stem="demo"))
+    with pytest.raises(guard.ModuleBlocked, match=r"config\.json"):
+        asyncio.run(loader.load_source(source, origin="https://example.com/demo.py", stem="demo"))

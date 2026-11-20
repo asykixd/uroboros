@@ -6,7 +6,7 @@ from telethon.errors import FloodWaitError
 from uroboros.database import Database
 from uroboros.decorators import CommandInfo
 from uroboros.dispatcher import Dispatcher
-from uroboros.loader import Command, Loader
+from uroboros.loader import Command, Loader, Registration
 
 
 class FakeMessage:
@@ -30,6 +30,7 @@ DEMO = SimpleNamespace(name="Demo")
 def make_dispatcher(tmp_path):
     db = Database(":memory:")
     loader = Loader(None, db, tmp_path)
+    loader._registrations[id(DEMO)] = Registration("demo", "", False)
     return Dispatcher(None, db, loader)
 
 
@@ -57,17 +58,18 @@ async def leave(message):
     raise SystemExit(0)
 
 
-def test_sys_exit_in_command_is_reported(tmp_path):
+def test_sys_exit_in_command_is_reported(tmp_path, caplog):
     dispatcher = make_dispatcher(tmp_path)
     command = Command(CommandInfo("leave", (), ""), leave, module=DEMO)
     message = FakeMessage()
     asyncio.run(dispatcher._run_command(command, "leave", message))
-    assert "SystemExit" in message.edits[-1]
+    assert "Код ошибки" in message.edits[-1] and "SystemExit" not in message.edits[-1]
+    assert "SystemExit" in caplog.text
 
 
 def test_sys_exit_in_watcher_is_logged(tmp_path, caplog):
     dispatcher = make_dispatcher(tmp_path)
-    watcher = SimpleNamespace(func=leave, module=DEMO)
+    watcher = SimpleNamespace(func=leave, module=DEMO, matches=lambda message: True)
     asyncio.run(dispatcher._run_watcher(watcher, FakeMessage()))
     assert "Demo" in caplog.text
     assert dispatcher.loader.stats.watcher_errors == {"Demo": 1}

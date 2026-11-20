@@ -8,6 +8,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .logs import protect
+from .service_state import atomic_write
+
 DEFAULT_PREFIX = "."
 
 
@@ -52,10 +55,9 @@ def _valid(api_id: str | None, api_hash: str | None) -> bool:
 
 
 def save_credentials(data_dir: Path, api_id: int, api_hash: str) -> None:
+    protect(api_hash)
     path = data_dir / "config.json"
-    path.write_text(json.dumps({"api_id": int(api_id), "api_hash": api_hash}), "utf-8")
-    if os.name == "posix":
-        path.chmod(0o600)
+    atomic_write(path, json.dumps({"api_id": int(api_id), "api_hash": api_hash}).encode("utf-8"))
 
 
 def valid_credentials(api_id: object, api_hash: object) -> bool:
@@ -84,4 +86,5 @@ def load_config(*, prompt: bool = True) -> Config | None:
         save_credentials(data_dir, int(api_id), api_hash)
 
     assert api_id is not None and api_hash is not None  # checked by valid_credentials or the prompt
+    protect(api_hash)
     return Config(api_id=int(api_id), api_hash=api_hash, data_dir=data_dir)

@@ -4,7 +4,7 @@ import pytest
 
 from uroboros import download
 from uroboros.database import Database
-from uroboros.loader import Loader, LoadError
+from uroboros.loader import Loader, LoadError, source_hash
 
 LIB_URL = "https://example.com/libs/counter.py"
 LIB = """
@@ -81,6 +81,20 @@ def test_library_source_is_cached_on_disk(tmp_path, fetched):
     assert len(list((tmp_path / "modules" / "libs").glob("*.py"))) == 1
 
 
+def test_library_cache_is_rechecked_for_each_consumer(tmp_path, fetched):
+    async def scenario():
+        db = Database(":memory:")
+        loader = Loader(None, db, tmp_path / "modules")
+        await loader.install(USER.format(name="A", url=LIB_URL), "a")
+        loader.lib_path(LIB_URL).write_text(LIB + "\n# local edit", "utf-8")
+        with pytest.raises(LoadError, match="Хеш кеша библиотеки"):
+            await loader.install(USER.format(name="B", url=LIB_URL), "b")
+        await loader.unload_all()
+        db.close()
+
+    asyncio.run(scenario())
+
+
 def test_plain_python_library(tmp_path, fetched):
     loader = Loader(None, Database(":memory:"), tmp_path / "modules")
     (inst,) = asyncio.run(loader.install(USER.format(name="A", url="https://example.com/plain.py"), "a"))
@@ -114,7 +128,7 @@ def test_dangerous_library_needs_trusted_module(tmp_path, monkeypatch):
         asyncio.run(loader.load_source(user, origin="https://example.com/user.py", stem="user"))
     assert loader.get_module("User") is None and not loader.libs
 
-    loader.guard.set_trusted("user", True)
+    loader.guard.set_trusted("user", True, source_hash(user))
     asyncio.run(loader.load_source(user, origin="https://example.com/user.py", stem="user"))
     assert type(loader.get_module("User").lib).__name__ == "Evil"
 

@@ -273,7 +273,7 @@ def test_requires_rejects_urls_and_options(spec):
 
 
 def test_download_requires_https():
-    with pytest.raises(LoadError, match="только по https"):
+    with pytest.raises(LoadError, match="публичные HTTPS-адреса"):
         asyncio.run(download.download("http://example.com/mod.py"))
 
 
@@ -305,6 +305,27 @@ def test_failed_update_restores_previous_version(loader):
     assert loader.get_command("hi") is not None
 
 
+def test_failed_install_metadata_commit_restores_source_and_commands(loader, monkeypatch):
+    run(loader.install(DEMO, "previous"))
+    original = loader.db.set
+
+    def fail(owner, key, value):
+        if owner == "uroboros.loader" and key == "pins":
+            raise OSError("simulated write failure")
+        return original(owner, key, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loader.db, "set", fail)
+        with pytest.raises(OSError, match="simulated write failure"):
+            run(loader.install(DEMO.replace('"hi"', '"hey"'), "new"))
+
+    assert loader.installed() == {"demo": "previous"}
+    assert (loader.modules_dir / "demo.py").read_bytes() == DEMO.encode("utf-8")
+    assert loader.get_command("hi") is not None and loader.get_command("hey") is None
+    run(loader.reload_all())
+    assert loader.get_command("hi") is not None and loader.get_command("hey") is None
+
+
 def test_module_code_errors_are_load_errors(loader):
     with pytest.raises(LoadError, match="Ошибка в коде модуля: NameError"):
         run(loader.install("from uroboros import Module\nundefined_name\nclass X(Module):\n    pass\n", "x"))
@@ -332,3 +353,9 @@ def test_unreadable_module_file_does_not_stop_startup(loader, db, tmp_path):
     fresh = Loader(None, db, tmp_path / "modules")
     run(fresh.load_all())
     assert fresh.get_module("other") is not None and fresh.get_module("demo") is None
+
+
+def test_missing_dependency_prevents_running_module_source(builtin_loader):
+    source = "# requires: uroboros-test-missing-package==1\nraise AssertionError('module ran')\n"
+    with pytest.raises(LoadError, match="uroboros-test-missing-package==1"):
+        asyncio.run(builtin_loader.install(source, "file:missing.py", force=True))

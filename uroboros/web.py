@@ -1,23 +1,24 @@
 """Веб-панель первого входа: api_id/api_hash → номер → код → пароль 2FA, или вход по QR-коду.
 
 Поднимается, только если нет сессии, и выключается сразу после входа. По умолчанию слушает
-``127.0.0.1``; каждый запрос должен нести одноразовый токен из ссылки, которую бот пишет в консоль.
+``127.0.0.1``. Одноразовая ссылка из приватного файла открывает короткую сессию браузера.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
 import html
 import logging
 import secrets
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
+from . import logs, web_access
 from .config import Config, save_credentials, valid_credentials
 
 if TYPE_CHECKING:
@@ -30,6 +31,9 @@ DEFAULT_PORT = 8080
 QR_REFRESH = 3  # как часто страница с QR-кодом проверяет, отсканирован ли он
 QR_RETRY = 5  # пауза перед новой попыткой, если новый QR-код получить не удалось
 FINISH_DELAY = 1  # успеть отдать страницу «Готово» перед выключением
+LOGIN_LIFETIME = 900
+LOGIN_ATTEMPTS = 30
+ACTION_INTERVAL = 1.0
 
 
 def _error_text(error: Exception) -> str:
@@ -49,7 +53,7 @@ def _error_text(error: Exception) -> str:
             return text
     if isinstance(error, errors.FloodWaitError):
         return f"Telegram просит подождать {error.seconds} с перед следующей попыткой"
-    return f"Ошибка Telegram: {error}"
+    return f"Ошибка Telegram: {logs.redact(str(error))}"
 
 
 class LoginFlow:
@@ -81,8 +85,14 @@ class LoginFlow:
 
                 self.client_factory = make_client
             assert self.config is not None  # the api step comes first
-            self.client = self.client_factory(self.config)
-            await self.client.connect()
+            candidate = self.client_factory(self.config)
+            try:
+                await candidate.connect()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await candidate.disconnect()
+                raise
+            self.client = candidate
         return self.client
 
     async def _step(self, coro_func: Callable[[], Any]) -> None:
@@ -145,6 +155,8 @@ class LoginFlow:
         await self._step(step)
 
     async def sign_in_password(self, password: str) -> None:
+        logs.protect(password)
+
         async def step() -> None:
             client = await self._get_client()
             await client.sign_in(password=password)
@@ -185,9 +197,15 @@ class LoginFlow:
 
     async def back(self) -> None:
         self.error = None
-        if self.qr_task is not None:
-            self.qr_task.cancel()
         self.state = "api" if self.config is None else "phone"
+        await self.stop_qr()
+
+    async def stop_qr(self) -> None:
+        task, self.qr_task = self.qr_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     def _finish(self) -> None:
         self.state = "done"
@@ -281,14 +299,14 @@ def _steps(state: str) -> str:
 
 def _form(token: str, action: str, body: str, submit: str) -> str:
     return (
-        f'<form method="post" action="/"><input type="hidden" name="token" value="{token}">'
+        f'<form method="post" action="/"><input type="hidden" name="csrf" value="{token}">'
         f'<input type="hidden" name="action" value="{action}">{body}<button type="submit">{submit}</button></form>'
     )
 
 
 def _link_button(token: str, action: str, text: str) -> str:
     return (
-        f'<form method="post" action="/"><input type="hidden" name="token" value="{token}">'
+        f'<form method="post" action="/"><input type="hidden" name="csrf" value="{token}">'
         f'<input type="hidden" name="action" value="{action}"><button class="link" type="submit">{text}</button></form>'
     )
 
@@ -375,7 +393,7 @@ def render(flow: LoginFlow, token: str) -> str:
             )
         )
     elif flow.state == "qr":
-        head = f'<meta http-equiv="refresh" content="{QR_REFRESH}; url=/?token={token}">'
+        head = f'<meta http-equiv="refresh" content="{QR_REFRESH}; url=/">'
         body = (
             "<h1>📷 Вход по QR-коду</h1><p>Telegram на телефоне → Настройки → Устройства → Подключить устройство.</p>"
             + error
@@ -392,37 +410,54 @@ def render(flow: LoginFlow, token: str) -> str:
     return _page(_steps(flow.state) + body, head=head)
 
 
-DENIED = _page(
-    "<h1>🔐 Нет доступа</h1><p>Откройте ссылку из консоли Uroboros целиком — в ней есть одноразовый ключ.</p>",
-    title="Uroboros",
-)
-
-
-def make_app(flow: LoginFlow, token: str) -> web.Application:
-    def allowed(given: object) -> bool:
-        # A form field may be a file upload, not a string.
-        return isinstance(given, str) and hmac.compare_digest(given, token)
+def make_app(flow: LoginFlow, token: str, *, access: web_access.PanelAccess | None = None) -> web.Application:
+    session = access or web_access.PanelAccess(token, name="login", session_age=LOGIN_LIFETIME, origin=None)
+    transitions = asyncio.Lock()
+    attempts = 0
+    last_attempt: dict[str, float] = {}
 
     def page(text: str, status: int = 200) -> web.Response:
         return web.Response(
             text=text,
             status=status,
             content_type="text/html",
-            headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"},
+            headers={
+                **web_access.HEADERS,
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+            },
         )
 
     async def show(request: web.Request) -> web.Response:
-        if not allowed(request.query.get("token")):
-            return page(DENIED, 403)
-        return page(render(flow, token))
+        if not session.authenticated(request):
+            return session.denied()
+        response = page(render(flow, session.csrf))
+        if flow.done.is_set():
+            session.end(response)
+        return response
 
     async def act(request: web.Request) -> web.Response:
+        nonlocal attempts
+        if not session.authenticated(request) or not session.origin_ok(request):
+            return session.denied()
         form = await request.post()
-        if not allowed(form.get("token")):
-            return page(DENIED, 403)
+        if not web_access.present(form.get("csrf"), session.csrf):
+            return session.denied()
+        if any(not isinstance(value, str) for value in form.values()):
+            return page("Некорректные данные формы", 400)
         action = form.get("action")
-        if flow.state != "done":
-            if action == "api":
+        if not isinstance(action, str) or action not in {"api", "phone", "code", "password", "qr", "back"}:
+            return page("Неизвестное действие", 400)
+        async with transitions:
+            if not session.authenticated(request):
+                return session.denied()
+            if attempts >= LOGIN_ATTEMPTS:
+                return page("Слишком много попыток. Запустите Uroboros снова.", 429)
+            now = time.monotonic()
+            if now - last_attempt.get(action, -ACTION_INTERVAL) < ACTION_INTERVAL:
+                return page("Повторите попытку через секунду", 429)
+            last_attempt[action] = now
+            attempts += 1
+            if action == "api" and flow.state == "api":
                 await flow.set_api(str(form.get("api_id", "")), str(form.get("api_hash", "")))
             elif action == "phone" and flow.state in ("phone", "code"):
                 await flow.send_code(str(form.get("phone", "")))
@@ -430,16 +465,16 @@ def make_app(flow: LoginFlow, token: str) -> web.Application:
                 await flow.sign_in_code(str(form.get("code", "")))
             elif action == "password" and flow.state == "password":
                 await flow.sign_in_password(str(form.get("password", "")))
-            elif action == "qr":
+            elif action == "qr" and flow.state == "phone":
                 await flow.start_qr()
-            elif action == "back":
+            elif action == "back" and flow.state in ("qr", "code"):
                 await flow.back()
-        # После POST — на GET, чтобы обновление страницы не отправляло форму ещё раз.
-        raise web.HTTPSeeOther(f"/?token={token}")
+        return web.Response(status=303, headers={**web_access.HEADERS, "Location": "/"})
 
-    app = web.Application()
+    app = web.Application(client_max_size=16 * 1024)
     app.router.add_get("/", show)
     app.router.add_post("/", act)
+    app.router.add_post("/session", session.exchange)
     return app
 
 
@@ -454,7 +489,12 @@ async def first_login(
     """Поднимает панель, ждёт входа и выключает её. Возвращает конфиг и подключённый клиент."""
     flow = LoginFlow(data_dir, config, client)
     token = secrets.token_urlsafe(24)
-    runner = web.AppRunner(make_app(flow, token), access_log=None)
+    try:
+        url, origin = web_access.panel_url(host, port, "UROBOROS_WEB_ORIGIN", docker=True)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    access = web_access.PanelAccess(token, name="login", session_age=LOGIN_LIFETIME, origin=origin)
+    runner = web.AppRunner(make_app(flow, token, access=access), access_log=None)
     await runner.setup()
     try:
         await web.TCPSite(runner, host, port).start()
@@ -462,28 +502,28 @@ async def first_login(
         await runner.cleanup()
         raise SystemExit(f"Не удалось открыть веб-панель на {host}:{port}: {e}. Другой порт: --port 8081") from e
 
-    shown_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-    url = f"http://{shown_host}:{port}/?token={token}"
-    lines = ["", "Откройте в браузере, чтобы войти в Telegram:", f"  {url}", ""]
-    if host == DEFAULT_HOST:
-        lines += [
-            "На сервере без браузера пробросьте порт со своего компьютера:",
-            f"  ssh -L {port}:127.0.0.1:{port} пользователь@сервер",
-            "и откройте ссылку у себя. Вход в консоли: --cli",
-            "",
-        ]
-    else:
-        lines += ["Панель доступна не только с этого компьютера: не показывайте ссылку посторонним.", ""]
-    print("\n".join(lines), flush=True)
-    log.info("Веб-панель входа: http://%s:%d", host, port)
-
     try:
-        await flow.done.wait()
+        if port == 0 and origin is None:
+            port = runner.addresses[0][1]
+            url, _ = web_access.panel_url(host, port, "UROBOROS_WEB_ORIGIN", docker=True)
+        path = access.publish(data_dir, url)
+        print(f"Одноразовая ссылка для входа в Telegram находится в {path}", flush=True)
+        if origin is None:
+            print(f"Вход с другого компьютера: ssh -L {port}:127.0.0.1:{port} пользователь@сервер", flush=True)
+        log.info("Веб-панель входа: %s", url)
+        try:
+            await asyncio.wait_for(flow.done.wait(), timeout=LOGIN_LIFETIME)
+        except asyncio.TimeoutError:
+            raise SystemExit("Истекло время входа в Telegram. Запустите Uroboros снова.") from None
         await asyncio.sleep(FINISH_DELAY)
     finally:
-        if flow.qr_task is not None:
-            flow.qr_task.cancel()
-        await runner.cleanup()
+        try:
+            await flow.stop_qr()
+            access.end()
+            if not flow.done.is_set():
+                await flow._reset_client()
+        finally:
+            await runner.cleanup()
     log.info("Вход выполнен, веб-панель выключена")
     assert flow.config is not None and flow.client is not None  # done is set only after login
     return flow.config, flow.client

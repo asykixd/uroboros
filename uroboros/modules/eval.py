@@ -1,13 +1,15 @@
 import ast
 import asyncio
-import contextlib
 import inspect
 import io
+import os
 import traceback
 
 import telethon
 
-from uroboros import Module, command, utils
+from uroboros import Module, command, processes, utils
+
+ENABLE_ENV = "UROBOROS_ENABLE_EVAL"
 
 
 async def aeval(code, env):
@@ -36,11 +38,13 @@ class Eval(Module):
         "running": "⏳ <b>Running</b> <code>{cmd}</code>",
         "empty": "(empty)",
         "exit_code": "Exit code",
+        "disabled": "Execution is disabled. Set <code>UROBOROS_ENABLE_EVAL=1</code> on the host to enable it.",
+        "saved_messages_only": "Run this command from the account's Saved Messages.",
     }
     strings_ru = {
         "_cls_doc": "Выполнение Python-кода и shell-команд",
-        "_cmd_doc_e": "<код> — выполнить Python-код (доступны client, message, reply, db, loader)",
-        "_cmd_doc_t": "<команда> — выполнить shell-команду",
+        "_cmd_doc_e": "<код> — выполнить Python-код в «Избранном» при UROBOROS_ENABLE_EVAL=1",
+        "_cmd_doc_t": "<команда> — выполнить shell-команду в «Избранном» при UROBOROS_ENABLE_EVAL=1",
         "no_code": "❌ <b>Какой код выполнить?</b>",
         "code": "🐍 <b>Код</b>",
         "output": "📤 <b>Вывод</b>",
@@ -50,11 +54,25 @@ class Eval(Module):
         "running": "⏳ <b>Выполняю</b> <code>{cmd}</code>",
         "empty": "(пусто)",
         "exit_code": "Код выхода",
+        "disabled": "Выполнение отключено. Для включения задайте <code>UROBOROS_ENABLE_EVAL=1</code> на хосте.",
+        "saved_messages_only": "Выполните команду в «Избранном» этого аккаунта.",
     }
+
+    async def _allowed(self, message):
+        if os.environ.get(ENABLE_ENV) != "1":
+            await utils.answer(message, self.strings("disabled"))
+            return False
+        me = self.loader.security.me_id
+        if me is None or not message.out or getattr(message, "chat_id", None) != me:
+            await utils.answer(message, self.strings("saved_messages_only"))
+            return False
+        return True
 
     @command("e", aliases=["eval"], access="owner", emoji="🐍")
     async def e(self, message):
-        """<code> — run Python code (client, message, reply, db, loader are available)"""
+        """<code> — run Python in Saved Messages with UROBOROS_ENABLE_EVAL=1"""
+        if not await self._allowed(message):
+            return
         code = utils.get_args_raw(message)
         if not code:
             await utils.answer(message, utils.card(self.strings("no_code"), hint="<code>e 2 + 2</code>"))
@@ -74,10 +92,19 @@ class Eval(Module):
             "asyncio": asyncio,
         }
         stdout = io.StringIO()
+
+        def write(*objects, sep=" ", end="\n", file=None, flush=False):
+            if file is not None:
+                print(*objects, sep=sep, end=end, file=file, flush=flush)
+                return
+            remaining = 2000 - stdout.tell()
+            if remaining > 0:
+                stdout.write((sep.join(map(str, objects)) + end)[:remaining])
+
+        env["print"] = write
         try:
-            with contextlib.redirect_stdout(stdout):
-                result = await aeval(code, env)
-            failed, output = False, "" if result is None else repr(result)
+            result = await asyncio.wait_for(aeval(code, env), 30)
+            failed, output = False, "" if result is None else repr(result)[:2000]
         except Exception:
             failed, output = True, traceback.format_exc(limit=-3)
 
@@ -93,20 +120,19 @@ class Eval(Module):
 
     @command("t", aliases=["terminal"], access="owner", emoji="💻")
     async def t(self, message):
-        """<command> — run a shell command"""
+        """<command> — run a shell command in Saved Messages with UROBOROS_ENABLE_EVAL=1"""
+        if not await self._allowed(message):
+            return
         cmd = utils.get_args_raw(message)
         if not cmd:
             await utils.answer(message, utils.card(self.strings("no_cmd"), hint="<code>t uptime</code>"))
             return
         await utils.answer(message, self.strings("running", cmd=cmd))
-        proc = await asyncio.create_subprocess_shell(
-            cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-        )
-        output, _ = await proc.communicate()
-        text = output.decode(errors="replace").strip() or self.strings("empty")
-        status = "✅" if proc.returncode == 0 else "❌"
+        code, output = await processes.run(cmd, timeout=30, limit=3000)
+        text = output or self.strings("empty")
+        status = "✅" if code == 0 else "❌"
         await utils.answer(
             message,
             f"💻 <code>{utils.escape_html(cmd)}</code>\n<pre>{utils.escape_html(text)}</pre>\n"
-            f"{status} {self.strings('exit_code')}: <code>{proc.returncode}</code>",
+            f"{status} {self.strings('exit_code')}: <code>{code}</code>",
         )

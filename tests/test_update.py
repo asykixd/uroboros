@@ -1,12 +1,15 @@
 import asyncio
+import hashlib
+import json
 import sys
+from pathlib import Path
 
 import pytest
 from conftest import FakeMessage
 from fake_inline import FakeMessage as InlineMessage
 from fake_inline import make_env, press
 
-from uroboros import updater
+from uroboros import update_dependencies, updater
 
 
 class FakeGit:
@@ -35,7 +38,12 @@ class FakeGit:
         if cmd == "rev-parse":
             if args[1] == "--abbrev-ref":
                 return 0, "master"
+            if args[1] == "FETCH_HEAD^{commit}":
+                return 0, self.target if len(self.target) == 40 else "b" * 40
             return 0, self.head if args[1] == "HEAD" else self.target
+        if cmd == "ls-remote":
+            digest = self.target if len(self.target) == 40 else "b" * 40
+            return 0, "\n".join(f"{digest}\trefs/tags/{tag}" for tag in self.tags.split())
         if cmd == "tag":
             return 0, self.tags
         if cmd == "merge-base":
@@ -56,6 +64,7 @@ class FakeGit:
 @pytest.fixture
 def system(builtin_loader, monkeypatch):
     monkeypatch.setattr(updater, "is_git_checkout", lambda: True)
+    monkeypatch.setattr(update_dependencies, "installed", dict)
     monkeypatch.delenv("UROBOROS_DOCKER", raising=False)
     module = builtin_loader.get_module("system")
     module.restarted = False
@@ -129,7 +138,24 @@ def test_stable_channel_uses_latest_tag(system, monkeypatch):
     fake = FakeGit(tags="v0.1.0b1 v0.3.0-dev v0.10.0-dev v0.3.0 junk")
     assert "stable" in run(".update channel stable")
     assert "v0.10.0-dev" in run(".update")
+    assert updater.RELEASE_REMOTE in fake.ran("ls-remote")[0]
+    assert not fake.ran("tag")
     assert "❌" in run(".update channel nightly")
+
+
+def test_stable_channel_rejects_tag_that_changed_before_fetch(monkeypatch):
+    fake = FakeGit(tags="v1.0.0")
+    original = fake.git
+
+    def changed(args):
+        if args == ("rev-parse", "FETCH_HEAD^{commit}"):
+            return 0, "c" * 40
+        return original(args)
+
+    fake.git = changed
+    monkeypatch.setattr(updater, "run_process", fake)
+    with pytest.raises(updater.UpdateError, match="изменился"):
+        asyncio.run(updater.check("stable"))
 
 
 def test_tag_order():
@@ -169,6 +195,7 @@ def test_daily_notification(system, monkeypatch):
 def test_inline_confirmation(tmp_path, monkeypatch):
     env = make_env(tmp_path, builtins=True)
     monkeypatch.setattr(updater, "is_git_checkout", lambda: True)
+    monkeypatch.setattr(update_dependencies, "installed", dict)
     monkeypatch.delenv("UROBOROS_DOCKER", raising=False)
     fake = FakeGit()
     monkeypatch.setattr(updater, "run_process", fake)
@@ -212,6 +239,50 @@ def test_check_pip(pip_install):
     assert update.target == "uroboros-userbot==1.2.0" and update.label == "PyPI 1.2.0"
     assert asyncio.run(updater.check_pip("beta", "1.0.0")).target.endswith("==1.3.0.dev0")
     assert asyncio.run(updater.check_pip("stable", "1.2.0")) is None
+
+
+def test_pip_release_requires_matching_manifest_pypi_and_bytes(tmp_path, monkeypatch):
+    resource = "uroboros_userbot-1.2.0-py3-none-any.whl"
+    wheel = b"verified test bytes"
+    constraints = b"qrcode==8.2\n"
+    digest = hashlib.sha256(wheel).hexdigest()
+    commit = "a" * 40
+    manifest = {
+        "schema": 1,
+        "repository": updater.GITHUB_REPO,
+        "tag": "v1.2.0",
+        "version": "1.2.0",
+        "commit": commit,
+        "sha256": {resource: digest, "constraints.txt": hashlib.sha256(constraints).hexdigest()},
+    }
+    url = f"https://files.pythonhosted.org/packages/{resource}"
+    response = {"urls": [{"url": url, "filename": resource, "digests": {"sha256": digest}}]}
+
+    def fetch(name, limit, hosts):
+        if name.endswith("/release.json"):
+            return json.dumps(manifest).encode()
+        if name.endswith("/json"):
+            return json.dumps(response).encode()
+        if name.endswith("/constraints.txt"):
+            return constraints
+        assert name == url
+        return wheel
+
+    def resolve(repo, tag):
+        assert repo == updater.GITHUB_REPO and tag == "refs/tags/v1.2.0"
+        return commit
+
+    monkeypatch.setattr(updater, "_release_fetch", fetch)
+    monkeypatch.setattr(updater.github, "resolve_commit", resolve)
+    spec = "uroboros-userbot==1.2.0"
+    command = updater._prepare_pip_release(spec, tmp_path)
+    assert command[-3:] == ("--constraint", str(tmp_path / "constraints.txt"), str(tmp_path / resource))
+    assert (tmp_path / resource).read_bytes() == wheel
+    assert (tmp_path / "constraints.txt").read_bytes() == constraints
+
+    wheel = b"modified file"
+    with pytest.raises(updater.UpdateError, match="downloaded bytes"):
+        updater._prepare_pip_release(spec, tmp_path)
 
 
 def test_install_pip_rolls_back(pip_install, monkeypatch):
@@ -259,6 +330,10 @@ def pip_dev(pip_install, monkeypatch):
 
     async def fake_run(*args):
         state["calls"].append(args)
+        if "--wheel-dir" in args:
+            directory = Path(args[args.index("--wheel-dir") + 1])
+            wheel = directory / "uroboros_userbot-1.1.0.dev0-py3-none-any.whl"
+            wheel.write_bytes(b"previous build")
         if state["fail"] and state["fail"] in args:
             return 1, "boom"
         return 0, ""
@@ -315,6 +390,13 @@ def test_check_pip_on_dev_follows_commits(pip_dev):
 
 def test_dev_command_on_pip(builtin_loader, pip_dev, monkeypatch):
     monkeypatch.delenv("UROBOROS_DOCKER", raising=False)
+    monkeypatch.setattr(updater, "official_installation", lambda: "uroboros-userbot==1.1.0.dev0")
+
+    async def prepare_dependencies(data_dir):
+        assert data_dir == builtin_loader.modules_dir.parent
+        return ""
+
+    monkeypatch.setattr(updater, "_prepare_dependencies", prepare_dependencies)
     system = builtin_loader.get_module("system")
     restarted = []
 

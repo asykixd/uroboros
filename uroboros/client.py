@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
+import logging
 import sys
+from copy import copy
 
 from telethon import TelegramClient
 
@@ -10,6 +13,8 @@ from . import __version__
 from .config import Config
 from .guard import Guard
 from .ratelimit import RateLimiter, current_module
+
+log = logging.getLogger(__name__)
 
 
 class UroborosClient(TelegramClient):
@@ -25,6 +30,57 @@ class UroborosClient(TelegramClient):
         if module is not None and self.limiter is not None:
             self.limiter.check(module, len(request) if isinstance(request, list) else 1)
         return await super().__call__(request, ordered, flood_sleep_threshold)
+
+    def add_event_handler(self, callback, event=None):
+        module = current_module.get()
+        loader = self.guard.loader if self.guard is not None else None
+        if loader is None or loader.registration(module) is None:
+            return super().add_event_handler(callback, event)
+
+        def scope_filter(original):
+            async def checked(event):
+                try:
+                    with loader.handler_context(module) as active:
+                        if active:
+                            result = original(event)
+                            return await result if inspect.isawaitable(result) else result
+                except (Exception, SystemExit):
+                    log.exception("Ошибка в фильтре Telethon модуля %s", module.name)
+                return False
+
+            return checked
+
+        async def wrapped(event):
+            with loader.handler_context(module) as active:
+                if active:
+                    result = callback(event)
+                    if inspect.isawaitable(result):
+                        await result
+
+        wrapped._uroboros_callback = callback
+        wrapped._uroboros_module = module
+        start = len(self._event_builders)
+        super().add_event_handler(callback, event)
+        for index in range(start, len(self._event_builders)):
+            builder, _ = self._event_builders[index]
+            isolated = copy(builder)
+            isolated.filter = scope_filter(isolated.filter)
+            self._event_builders[index] = (isolated, wrapped)
+
+    def remove_event_handler(self, callback, event=None):
+        removed = super().remove_event_handler(callback, event)
+        for _, wrapped in self._event_builders[:]:
+            if getattr(wrapped, "_uroboros_callback", None) == callback:
+                removed += super().remove_event_handler(wrapped, event)
+        return removed
+
+    def list_event_handlers(self):
+        return [(getattr(cb, "_uroboros_callback", cb), event) for cb, event in super().list_event_handlers()]
+
+    def _remove_module_handlers(self, module):
+        for _, handler in self._event_builders[:]:
+            if getattr(handler, "_uroboros_module", None) is module:
+                super().remove_event_handler(handler)
 
     @property
     def session(self):

@@ -21,6 +21,28 @@ def env(tmp_path):
     env.db.close()
 
 
+def test_confirmation_is_bound_to_initiator_and_consumed_before_callback(tmp_path):
+    env = make_env(tmp_path, builtins=True)
+    env.loader.security.add("owner", STRANGER_ID)
+    calls = []
+
+    async def apply(call):
+        calls.append(call.from_user.id)
+
+    async def scenario():
+        message = FakeMessage()
+        owner = env.loader.get_module("System").inline
+        button = owner._confirm_button(message, "Подтвердить", apply)
+        form = await owner.form(message, "Изменить?", button)
+        key = form.unit.keys[0]
+        for user_id in (STRANGER_ID, OWNER_ID, OWNER_ID):
+            query = SimpleNamespace(id="q", data=key, from_user=user(user_id), inline_message_id=form.inline_message_id)
+            await env.manager._on_callback(query)
+        assert calls == [OWNER_ID]
+
+    asyncio.run(scenario())
+
+
 def test_form_sends_and_calls_callback(env):
     calls = []
 

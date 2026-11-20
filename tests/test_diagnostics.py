@@ -37,8 +37,8 @@ def test_doctor_reports_failed_and_tampered_modules(builtin_loader):
 
     text = run(loader, ".doctor")
     assert "проблем: 4" in text  # two failures, two edited files
-    assert "<b>demo</b> — файл изменён не через Uroboros, опасный код" in text
-    assert "<b>other</b> — Ошибка в коде модуля: RuntimeError('boom')" in text
+    assert "<b>demo</b> — файл изменён не через Uroboros" in text
+    assert "<b>other</b> — файл изменён не через Uroboros" in text
     assert "🔏 <b>Файлы изменены не через Uroboros</b>\n<blockquote>▸ <b>demo</b>\n▸ <b>other</b>" in text
 
     # Reinstalling through Uroboros clears both problems.

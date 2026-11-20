@@ -1,8 +1,8 @@
 # Install
 
-Uroboros runs anywhere with Python 3.10+. On first run it prints a link to the web login panel: enter `api_id` and
-`api_hash` (from https://my.telegram.org/apps), phone, code and 2FA password, or scan a QR code. Console login:
-`--cli`.
+Uroboros requires Python 3.10+. On first run, open the one-time link from `data/.service/login-url.txt` in your
+browser. Enter `api_id` and `api_hash` from https://my.telegram.org/apps, then sign in with your phone or a QR code.
+Use `--cli` for console login.
 
 Data lives in `data/` next to the program (override with `UROBOROS_DATA`). It contains the Telegram session, which
 is full access to your account: never share it.
@@ -12,12 +12,42 @@ is full access to your account: never share it.
 | Option | Description |
 |---|---|
 | `--cli` | log in from the console instead of the web panel |
+| `--extensions`, `UROBOROS_EXTENSIONS` | `isolated` (default) runs supported third-party modules in local Docker workers. `compatibility` runs legacy modules in the userbot process |
+| `--worker-image` | locally built image used by isolated extensions (default `uroboros-worker:local`) |
 | `--host`, `--port` | web panel address (default `127.0.0.1:8080`), or `UROBOROS_WEB_HOST`, `UROBOROS_WEB_PORT` |
-| `--dashboard` | read-only status page after login: modules, load problems, inline bot, recent logs. Off by default, or `UROBOROS_DASHBOARD=1`; the link with a random token is printed to the console on every start |
+| `--dashboard` | read-only status page after login with modules, load problems, inline bot, and recent logs. Off by default. `UROBOROS_DASHBOARD=1` enables it. Open the link from `data/.service/dashboard-url.txt` |
 | `--dashboard-host`, `--dashboard-port` | status page address (default `127.0.0.1:8081`), or `UROBOROS_DASHBOARD_HOST`, `UROBOROS_DASHBOARD_PORT`. The page shows logs: keep it on localhost and use an SSH tunnel |
 | `UROBOROS_DATA` | data directory (default `./data`) |
 | `UROBOROS_API_ID`, `UROBOROS_API_HASH` | Telegram app credentials instead of `config.json` |
 | `UROBOROS_BOT_TOKEN` | your own inline bot instead of an auto-created one |
+| `UROBOROS_WEB_ORIGIN`, `UROBOROS_DASHBOARD_ORIGIN` | HTTPS origin for the respective panel when served through a TLS proxy, for example `https://bot.example.org` |
+
+## Isolated extensions
+
+On a host with Docker configured for Linux containers, build the worker from the same Uroboros release that you run.
+
+```bash
+docker build --target worker --tag uroboros-worker:local .
+```
+
+The worker supports native commands, their filters, lifecycle methods, and private JSON settings. Use
+`# meta broker: reply` to let a command send one plain-text reply. The working container has no network,
+application volume, or Telegram credentials. Its resource limits apply even when the install scan has been
+overridden. See [runtime protection](security.md#runtime-protection).
+
+For native modules with additional Python packages, prepare an image from a local lock file. List each direct
+and transitive package as `name==version --hash=sha256:<wheel digest>`. Check the selected wheel hashes before
+building. The prepare command prints the resulting image name for use with `--worker-image`.
+
+```bash
+uroboros --plan-worker-deps requirements.lock
+uroboros --prepare-worker-deps requirements.lock
+```
+
+Hikka, watchers, inline handlers, background loops, and modules that use the full Telegram client require
+`--extensions compatibility`. For the shipped Compose deployment, set `UROBOROS_EXTENSIONS=compatibility`
+to use trusted third-party modules inside the application container. The shipped configuration leaves the
+Docker socket outside that container.
 
 ## Updating
 
@@ -28,7 +58,10 @@ bot keeps running.
 After the restart the new version is on trial until it is ready (modules loaded, commands accepted). If startup
 fails, or the bot doesn't get there in 2 starts (e.g. killed and restarted by systemd), the previous version is
 reinstalled and the bot restarts into it; a notice with the reason arrives in Saved Messages. The same applies to
-`.dev on` / `.dev off`. The trial marker is `data/update-pending.json`.
+`.dev on` / `.dev off`. The authenticated trial marker and the encrypted pre-migration snapshot live under
+`data/.service/`. A transient Telegram connection failure pauses the trial. On rollback Uroboros restores
+the pre-migration database with the previous release and its saved dependency wheels. Before updating,
+Uroboros builds those wheels from the installed package files. The rollback uses the local copies offline.
 
 - `.update channel beta`: every commit on the bot's branch (default); `master` is stable, `dev` is development;
 - `.update channel stable`: releases (tags) only;
@@ -59,11 +92,49 @@ Data goes to `uroboros/data`. Update with `.update` (from PyPI). `.dev on` works
 the latest `dev` commit as a GitHub archive, and `.update` then follows `dev` commits; `.dev off` returns to the
 latest PyPI release.
 
+## Local maintenance
+
+Run these commands from the same installation with the same `UROBOROS_DATA`.
+
+```bash
+uroboros doctor --json
+uroboros modules verify
+uroboros modules plan ./weather.py --against weather
+uroboros backup verify ./backup.zip
+uroboros backup restore ./backup.zip
+```
+
+`doctor` checks SQLite integrity and schema and shows the last recorded successful backups.
+`modules verify` compares local sources with their approved hashes. `modules plan` reads a proposed source
+and compares permissions with the named installed module. Both commands leave extension code unexecuted.
+
+The restore preview lists affected settings and files and prints the archive SHA-256. With Uroboros stopped,
+add `--apply --sha256 <reviewed hash>` to apply that archive. The previous state is saved as an encrypted
+backup at `data/.service/restore-previous.urb`. Keep `data/.service/state.key` private and retain it for
+local backups. In Telegram, reply to the archive with `.restore` to preview and `.restore -f` to apply.
+
 ## Linux and VPS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/asykixd/uroboros/master/install.sh | sh
+git clone https://github.com/asykixd/uroboros "$HOME/uroboros"
+sh "$HOME/uroboros/install.sh"
 ```
+
+### Verified releases
+
+For releases that include `install.sh` and `release.json`, use an authenticated GitHub CLI session. Set `tag` to
+that release's tag and run these commands from a directory for the downloaded files.
+
+```bash
+tag=vX.Y.Z
+gh release download "$tag" --repo asykixd/uroboros --pattern install.sh --pattern release.json
+gh attestation verify install.sh --repo asykixd/uroboros \
+  --signer-workflow asykixd/uroboros/.github/workflows/publish.yml \
+  --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+sh install.sh --release-manifest release.json
+```
+
+The installer verifies the manifest's attestation, checks its script hash and checks out the recorded commit.
 
 The script checks Python and git, clones the repo to `~/uroboros` (override with `UROBOROS_DIR`), creates a
 virtualenv and starts the bot. Debian/Ubuntu may need `sudo apt install git python3 python3-venv`.
@@ -74,7 +145,7 @@ On a headless VPS, open the login panel through an SSH tunnel from your computer
 ssh -L 8080:127.0.0.1:8080 user@server
 ```
 
-then open the link from the console in your local browser.
+then open the one-time link from the server's `data/.service/login-url.txt` in your local browser.
 
 ### systemd service
 
@@ -96,7 +167,8 @@ place; systemd is fine with that.
 ## Termux (Android)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/asykixd/uroboros/master/install.sh | sh
+git clone https://github.com/asykixd/uroboros "$HOME/uroboros"
+sh "$HOME/uroboros/install.sh"
 ```
 
 In Termux the script installs `python`, `git` and `rust`: Rust builds `pydantic-core` for the inline bot, which
@@ -112,14 +184,23 @@ Termux:Boot starts the bot without a terminal, so log in manually first.
 
 ## Docker
 
+On Linux, create a private data directory owned by UID/GID 10001 from the checkout before starting Compose
+for the first time, for example with `sudo install -d -m 700 -o 10001 -g 10001 ./data`.
+
 ```bash
 git clone https://github.com/asykixd/uroboros && cd uroboros
 docker compose up -d
 docker compose logs -f
 ```
 
-The login link appears in the logs; the panel is reachable only from this machine (`127.0.0.1:8080`). Data is in
-`./data`. Update with `git pull && docker compose up -d --build` (`.update` doesn't work in Docker).
+The application runs as UID/GID 10001 by default. On a Linux host, give the service account ownership of the
+dedicated data directory. For a bind mount owned by the intended host account, set `UROBOROS_UID` and
+`UROBOROS_GID` to that account's numeric IDs. Before rebuilding an existing root-owned deployment, stop it
+and transfer ownership of its data directory to the configured UID/GID. For the default `./data` directory,
+run `sudo chown -R 10001:10001 ./data` and `sudo chmod 700 ./data` from the Compose directory.
+
+Open the link from `./data/.service/login-url.txt`. Compose exposes the login panel on `127.0.0.1:8080`. Update
+with `git pull && docker compose up -d --build`.
 
 **Prebuilt image.** Every release is published to GHCR for amd64 and arm64 as `ghcr.io/asykixd/uroboros:X.Y.Z`
 and `:latest`, so you don't need the source:
@@ -135,6 +216,10 @@ Update: `docker pull ghcr.io/asykixd/uroboros:latest`, then `docker rm -f urobor
 
 ## Windows
 
+Use a private `UROBOROS_DATA` directory under the account that runs Uroboros. In the folder's **Properties →
+Security → Advanced** window, review inherited access and grant the runtime account access to this folder,
+subfolders and files. Keep administrative recovery access as required by your system.
+
 1. Install [Python 3.10+](https://www.python.org/downloads/) (check "Add python.exe to PATH") and
    [Git](https://git-scm.com/download/win).
 2. In PowerShell:
@@ -147,14 +232,14 @@ python -m venv .venv
 .venv\Scripts\python -m uroboros
 ```
 
-Open the link from the console in a browser. Keep the console window open: `.restart` and `.update` restart the bot
-in it.
+Open the link from `data\.service\login-url.txt` in a browser. Keep the console window open for `.restart` and `.update`.
 
 ## macOS
 
 ```bash
 brew install python git
-curl -fsSL https://raw.githubusercontent.com/asykixd/uroboros/master/install.sh | sh
+git clone https://github.com/asykixd/uroboros "$HOME/uroboros"
+sh "$HOME/uroboros/install.sh"
 ```
 
 Or manually, as on Linux: `git clone`, `python3 -m venv .venv`, `.venv/bin/pip install -e .`,

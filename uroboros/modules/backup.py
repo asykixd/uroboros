@@ -8,6 +8,7 @@ from uroboros import ConfigValue, Module, ModuleConfig, backup, command, loop, s
 log = logging.getLogger(__name__)
 MAX_TRACKED = 100
 SENT_KEY = "auto_sent"  # [[chat, message id], ...] of autobackups this bot sent, oldest first
+DELETE_KEY = "auto_pending_delete"
 
 
 def chat_value(value):
@@ -43,11 +44,10 @@ class Backup(Module):
         "where": "💬 Where: {where}",
         "keep_last": "🗂 Keep: the latest <code>{keep}</code>",
         "keep_all": "🗂 Keep: all",
-        "own_chat_only": "⚠️ Contains the inline bot token: send it only to your own chat",
+        "own_chat_only": "⚠️ Backups can include private module data: choose a private chat",
         "auto_hint": "chat — <code>{prefix}cfg backup chat</code> · turn off — <code>{prefix}backup auto off</code>",
         "contents": "🗄 Database and modules",
         "no_session": "🔒 No session and config.json",
-        "token_inside": "⚠️ Contains the inline bot token: don't forward it",
         "restore_hint": "restore: reply to the file with <code>{prefix}restore</code>",
         "manual_title": "Uroboros backup",
         "auto_title": "Uroboros auto backup",
@@ -55,6 +55,11 @@ class Backup(Module):
         "reply_to_zip": "❌ <b>Reply to a backup zip file</b>",
         "too_big": "❌ <b>The archive is larger than 50 MB</b>",
         "restoring": "⏳ <b>Restoring the backup...</b>",
+        "preview_title": "♻️ <b>Restore preview</b>",
+        "preview_files": "📄 Files changed: <code>{count}</code>",
+        "preview_settings": "🗄 Settings: <code>+{added} / −{removed} / ~{changed}</code>",
+        "preview_removed": "⏹ Extensions removed: {names}",
+        "preview_snapshot": "🔐 Previous state will be saved as <code>.service/{filename}</code>",
         "foreign_of": "account <code>{owner}</code>",
         "foreign_unknown": "an unknown account",
         "foreign": "👤 The backup is from {source}, not yours",
@@ -74,9 +79,7 @@ class Backup(Module):
         "_cmd_doc_backup": (
             "[auto [часы | off] [сколько хранить]] — бэкап БД и модулей в «Избранное»; auto — по расписанию"
         ),
-        "_cmd_doc_restore": (
-            "[-f] (ответом на бэкап) — восстановить БД и модули и перезапуститься; -f — чужой бэкап или опасный код"
-        ),
+        "_cmd_doc_restore": "[-f] (ответом на бэкап) — показать изменения; -f — применить и перезапуститься",
         "_cfg_doc_interval": "Автобэкап раз в столько часов, 0 — выключен",
         "_cfg_doc_chat": "Куда отправлять автобэкап",
         "_cfg_doc_keep": "Сколько последних автобэкапов хранить в чате, 0 — все",
@@ -93,11 +96,10 @@ class Backup(Module):
         "where": "💬 Куда: {where}",
         "keep_last": "🗂 Хранить: последние <code>{keep}</code>",
         "keep_all": "🗂 Хранить: все",
-        "own_chat_only": "⚠️ Внутри токен inline-бота: отправляйте только в свой чат",
+        "own_chat_only": "⚠️ В бэкапе могут быть личные данные модулей: выберите приватный чат",
         "auto_hint": "чат — <code>{prefix}cfg backup chat</code> · выключить — <code>{prefix}backup auto off</code>",
         "contents": "🗄 База данных и модули",
         "no_session": "🔒 Без сессии и config.json",
-        "token_inside": "⚠️ Внутри токен inline-бота: не пересылайте",
         "restore_hint": "восстановить: ответьте на файл <code>{prefix}restore</code>",
         "manual_title": "Бэкап Uroboros",
         "auto_title": "Автобэкап Uroboros",
@@ -105,6 +107,11 @@ class Backup(Module):
         "reply_to_zip": "❌ <b>Ответьте на zip-файл бэкапа</b>",
         "too_big": "❌ <b>Архив больше 50 МБ</b>",
         "restoring": "⏳ <b>Восстанавливаю бэкап...</b>",
+        "preview_title": "♻️ <b>Предварительный просмотр восстановления</b>",
+        "preview_files": "📄 Изменится файлов: <code>{count}</code>",
+        "preview_settings": "🗄 Настройки: <code>+{added} / −{removed} / ~{changed}</code>",
+        "preview_removed": "⏹ Будут отключены: {names}",
+        "preview_snapshot": "🔐 Предыдущие данные сохранятся в <code>.service/{filename}</code>",
         "foreign_of": "аккаунта <code>{owner}</code>",
         "foreign_unknown": "неизвестного аккаунта",
         "foreign": "👤 Бэкап с {source}, а не с вашего",
@@ -138,7 +145,8 @@ class Backup(Module):
         )
 
     async def _send(self, chat, title_key):
-        data = await asyncio.to_thread(backup.create, self.db.raw, self.loader.modules_dir, self.loader.security.me_id)
+        snapshot = backup.capture(self.db.raw, self.loader.modules_dir, self.loader.security.me_id)
+        data = await asyncio.to_thread(backup.pack, snapshot)
         file = io.BytesIO(data)
         file.name = backup.file_name()
         prefix = utils.get_prefix(self.db.raw)
@@ -147,7 +155,7 @@ class Backup(Module):
             file,
             caption=utils.card(
                 f"💾 <b>{self.strings(title_key)}</b>",
-                [self.strings("contents"), self.strings("no_session"), self.strings("token_inside")],
+                [self.strings("contents"), self.strings("no_session")],
                 hint=self.strings("restore_hint", prefix=prefix),
             ),
             parse_mode="html",
@@ -161,6 +169,7 @@ class Backup(Module):
             await self._auto(message, args[1:])
             return
         await self._send("me", "manual_title")
+        self.db.set("last_manual", time.time())
         await utils.answer(message, self.strings("sent"))
 
     async def _auto(self, message, args):
@@ -210,14 +219,15 @@ class Backup(Module):
         if not hours or self.client is None:
             return
         if time.time() - self.db.get("last_auto", 0) < hours * 3600:
+            await self._retry_deletions()
             return
-        self.db.set("last_auto", time.time())
         chat = self.config["chat"]
         try:
             sent = await self._send(chat, "auto_title")
         except Exception:
             log.exception("Автобэкап не отправлен в %s", chat)
             return
+        self.db.set("last_auto", time.time())
         if getattr(sent, "id", None) is not None:
             await self._rotate([*self.db.get(SENT_KEY, []), [chat, sent.id]])
 
@@ -225,19 +235,29 @@ class Backup(Module):
         """Deletes autobackups beyond ``keep``: only ones this bot sent, so manual backups stay."""
         keep = self.config["keep"]
         old, sent = (sent[:-keep], sent[-keep:]) if keep and len(sent) > keep else ([], sent)
+        if old:
+            self.db.set(DELETE_KEY, [*self.db.get(DELETE_KEY, []), *old][-MAX_TRACKED:])
         self.db.set(SENT_KEY, sent[-MAX_TRACKED:])
+        await self._retry_deletions()
+
+    async def _retry_deletions(self):
+        if not self.config["keep"]:
+            return
         by_chat = {}
-        for chat, message_id in old:
-            by_chat.setdefault(chat, []).append(message_id)
+        for chat, message_id in self.db.get(DELETE_KEY, []):
+            by_chat.setdefault(chat, set()).add(message_id)
         for chat, ids in by_chat.items():
             try:
-                await self.client.delete_messages(chat, ids)
+                await self.client.delete_messages(chat, sorted(ids))
             except Exception:
                 log.exception("Старые автобэкапы в %s не удалены", chat)
+            else:
+                pending = self.db.get(DELETE_KEY, [])
+                self.db.set(DELETE_KEY, [entry for entry in pending if entry[0] != chat or entry[1] not in ids])
 
     @command("restore", access="owner", emoji="♻️")
     async def restore_cmd(self, message):
-        """[-f] (reply to a backup) — restore the DB and modules and restart; -f — foreign backup or dangerous code"""
+        """[-f] (reply to a backup) — preview the changes; -f — apply and restart"""
         force = utils.get_args_raw(message).strip() == "-f"
         reply = await message.get_reply_message()
         if not reply or not reply.file:
@@ -248,14 +268,29 @@ class Backup(Module):
             return
 
         await utils.answer(message, self.strings("restoring"))
-        data = await reply.download_media(bytes)
+        with backup.IncomingArchive() as buffer:
+            await reply.download_media(buffer)
+            data = buffer.getvalue()
         # Разбор архива — в потоке, запись — здесь: соединение SQLite привязано к основному потоку.
         archive = await asyncio.to_thread(backup.parse, data)
         reports = {stem: scan.scan(source) for stem, source in archive.modules.items()}
         dangerous = {stem: report for stem, report in reports.items() if report.dangerous}
         foreign = archive.is_foreign(self.loader.security.me_id)
-        if (dangerous or foreign) and not force:
-            lines = []
+        dump = backup.import_settings(archive, self.db.raw)
+        if not force:
+            impact = backup.preview(self.db.raw, self.loader.modules_dir, archive, dump)
+            lines = [
+                self.strings("preview_files", count=impact["files_changed"]),
+                self.strings(
+                    "preview_settings",
+                    added=impact["settings_added"],
+                    removed=impact["settings_removed"],
+                    changed=impact["settings_changed"],
+                ),
+            ]
+            if impact["extensions_removed"]:
+                lines.append(self.strings("preview_removed", names=", ".join(impact["extensions_removed"])))
+            lines.append(self.strings("preview_snapshot", filename=backup.PREVIOUS_ARCHIVE))
             if foreign:
                 source = (
                     self.strings("foreign_of", owner=archive.owner)
@@ -266,11 +301,11 @@ class Backup(Module):
             lines += [
                 f"🧩 <b>{utils.escape_html(stem)}</b>: {scan.summary(r.dangerous)}" for stem, r in dangerous.items()
             ]
-            title = self.strings("dangerous_title") if dangerous else self.strings("foreign_title")
+            title = self.strings("dangerous_title" if dangerous else "foreign_title" if foreign else "preview_title")
             hint = self.strings("force_hint", command=utils.get_prefix(self.db.raw) + "restore -f")
             await utils.answer(message, utils.card(title, lines, hint=hint))
             return
-        dump = backup.keep_account_settings(archive.dump, self.db.raw) if foreign else archive.dump
+        backup.save_previous(self.db.raw, self.loader.modules_dir)
         restored = backup.apply(dump, archive.modules, self.db.raw, self.loader.modules_dir)
         names = ", ".join(restored.modules) or self.strings("none")
         notes = [
@@ -278,14 +313,19 @@ class Backup(Module):
             for stem, report in reports.items()
             if report.findings
         ]
-        await utils.answer(
-            message,
-            utils.card(
-                self.strings("restored"),
-                [self.strings("db_keys", count=restored.keys), self.strings("modules", names=names)],
+        try:
+            await asyncio.wait_for(
+                utils.answer(
+                    message,
+                    utils.card(
+                        self.strings("restored"),
+                        [self.strings("db_keys", count=restored.keys), self.strings("modules", names=names)],
+                    )
+                    + ("\n" + self.strings("notice") + "\n" + utils.quote("\n".join(notes)) if notes else "")
+                    + "\n"
+                    + self.strings("restarting"),
+                ),
+                timeout=5,
             )
-            + ("\n" + self.strings("notice") + "\n" + utils.quote("\n".join(notes)) if notes else "")
-            + "\n"
-            + self.strings("restarting"),
-        )
-        await self.loader.get_module("System").restart(message)
+        finally:
+            await self.loader.get_module("System").restart(message)

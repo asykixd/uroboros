@@ -10,9 +10,15 @@ TOKEN = "t0ken"
 EVIL = "<script>alert(1)</script>"
 
 
-def fetch(loader, path):
+def fetch(loader, path, *, authenticated=False):
     async def scenario():
         async with TestClient(TestServer(dashboard.make_app(loader, TOKEN))) as http:
+            if authenticated:
+                origin = str(http.make_url("/")).rstrip("/")
+                auth = await http.post(
+                    "/session", data={"key": TOKEN}, headers={"Origin": origin}, allow_redirects=False
+                )
+                assert auth.status == 303 and auth.headers["Location"] == "/"
             response = await http.get(path)
             return response.status, response.headers, await response.text()
 
@@ -20,10 +26,10 @@ def fetch(loader, path):
 
 
 def test_requires_token(builtin_loader):
-    for path in ("/", "/?token=wrong", f"/?token={TOKEN}x"):
+    for path in ("/", "/?token=wrong", f"/?token={TOKEN}"):
         status, _, body = fetch(builtin_loader, path)
         assert status == 403 and "Нет доступа" in body and "Модули" not in body
-    status, headers, body = fetch(builtin_loader, f"/?token={TOKEN}")
+    status, headers, body = fetch(builtin_loader, "/", authenticated=True)
     assert status == 200 and "📦 Модули" in body and "<b>Help</b>" in body
     assert (
         "script-src" not in headers["Content-Security-Policy"]
@@ -39,18 +45,17 @@ def test_everything_is_escaped(builtin_loader, monkeypatch):
     loader.failures["broken"] = EVIL
     loader.tampered.add(EVIL)
     loader.inline = SimpleNamespace(ready=False, error=EVIL, release=lambda stem: None)
-    monkeypatch.setattr(dashboard.logs, "log_files", lambda: ["uroboros.log"])
-    monkeypatch.setattr(dashboard.logs, "read", lambda level=0: ["first", f"2026-01-01 [ERROR] x: {EVIL}"])
+    monkeypatch.setattr(dashboard.logs, "tail", lambda limit: ["first", f"2026-01-01 [ERROR] x: {EVIL}"])
 
-    _, _, body = fetch(loader, f"/?token={TOKEN}")
+    _, _, body = fetch(loader, "/", authenticated=True)
     assert "<script>" not in body and body.count("&lt;script&gt;") == 5
     assert "<b>Plain</b>" in body and "⚠️ Проблемы" in body and "first" in body
 
 
 def test_inline_states(builtin_loader):
-    assert "Inline-бот не подключён" in fetch(builtin_loader, f"/?token={TOKEN}")[2]
+    assert "Inline-бот не подключён" in fetch(builtin_loader, "/", authenticated=True)[2]
     builtin_loader.inline = SimpleNamespace(ready=True, bot_username="my_bot", release=lambda stem: None)
-    assert "Работает: @my_bot" in fetch(builtin_loader, f"/?token={TOKEN}")[2]
+    assert "Работает: @my_bot" in fetch(builtin_loader, "/", authenticated=True)[2]
 
 
 def free_port():
@@ -66,11 +71,13 @@ def test_start_prints_link_and_survives_busy_port(builtin_loader, capsys, caplog
         try:
             assert runner is not None
             assert await dashboard.start(builtin_loader, "127.0.0.1", port) is None  # busy: bot keeps running
+            path = builtin_loader.modules_dir.parent / ".service" / "dashboard-url.txt"
+            assert path.read_text("ascii").startswith(f"http://127.0.0.1:{port}/#")
         finally:
             await runner.cleanup()
-        return port
+        assert not path.exists()
 
-    port = asyncio.run(scenario())
+    asyncio.run(scenario())
     out = capsys.readouterr().out
-    assert f"http://127.0.0.1:{port}/?token=" in out and "не показывайте" not in out
-    assert "token=" not in caplog.text and "не запущена" in caplog.text
+    assert "dashboard-url.txt" in out and "/#" not in out
+    assert "/#" not in caplog.text and "не запущена" in caplog.text

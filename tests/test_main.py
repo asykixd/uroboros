@@ -214,7 +214,7 @@ def test_run_wires_components_in_order(monkeypatch, tmp_path):
         "inline.stop",
         "disconnect",
     ]
-    assert seen["activated"] == [loader.guard]
+    assert seen["activated"] == [loader.guard, None]
     assert client.limiter is loader.ratelimit and client.guard is loader.guard
     assert loader.security.me_id == 42 and loader.inline.loader is loader
     assert "help" in seen["commands"] and not loader.modules  # loaded, then unloaded on shutdown

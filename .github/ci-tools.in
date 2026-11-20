@@ -1,0 +1,6 @@
+setuptools>=77
+wheel
+build
+twine
+cyclonedx-bom
+pip-audit

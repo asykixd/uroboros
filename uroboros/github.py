@@ -19,6 +19,7 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MANIFEST = "manifest.json"
 MANIFEST_SIZE = 256 * 1024
+MAX_REPO_LIST = 2 * 1024 * 1024
 _NAME = r"[A-Za-z0-9_.-]+"
 
 _REPO_URL_RE = re.compile(rf"^(?:https?://)?(?:www\.)?github\.com/({_NAME})/({_NAME}?)(?:\.git)?/?$")
@@ -186,7 +187,10 @@ def list_modules(repo: str) -> list[str]:
         headers={"User-Agent": "Uroboros", "Accept": "application/vnd.github+json"},
     )
     with urllib.request.urlopen(request, timeout=30) as response:
-        items = json.load(response)
+        raw = response.read(MAX_REPO_LIST + 1)
+    if len(raw) > MAX_REPO_LIST:
+        raise LoadError("Список файлов репозитория слишком большой")
+    items = json.loads(raw)
     return sorted(
         item["name"].removesuffix(".py")
         for item in items

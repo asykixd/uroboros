@@ -17,6 +17,7 @@ import re
 from typing import Any
 
 from .. import types as core
+from ..database import ModuleDB
 from ..decorators import (
     CALLBACK_ATTR,
     COMMAND_ATTR,
@@ -404,19 +405,33 @@ LibraryConfig = ModuleConfig
 class HikkaDB:
     """БД в стиле Hikka: ``db.get(владелец, ключ, по_умолчанию)``."""
 
-    def __init__(self, db: Any):
+    def __init__(self, db: Any, scoped: ModuleDB | None = None):
         self._db = db
+        self._scoped = scoped
 
     def get(self, owner: str, key: str, default: Any = None) -> Any:
         if (owner, key) == ("hikka.main", "command_prefix"):
             from ..utils import get_prefix
 
             return get_prefix(self._db)
+        if self._scoped is not None:
+            return self._scoped._get(owner, key, default)
         return self._db.get(owner, key, default)
 
     def set(self, owner: str, key: str, value: Any) -> bool:
-        self._db.set(owner, key, value)
+        if self._scoped is None:
+            self._db.set(owner, key, value)
+        else:
+            self._scoped._set(owner, key, value)
         return True
+
+    def persist(self) -> None:
+        if self._scoped is not None:
+            self._scoped.persist()
+
+    def publish(self) -> None:
+        if self._scoped is not None:
+            self._scoped.publish()
 
     def pointer(self, owner: str, key: str, default: Any = None, item_type: Any = None) -> Any:
         return self.get(owner, key, default)
@@ -535,7 +550,7 @@ def _bind_common(obj: Any, loader: Any) -> None:
     aliases.install()
     state.loader = loader
     obj.allmodules = Modules(loader)
-    obj.db = obj._db = HikkaDB(loader.db)
+    obj.db = obj._db = HikkaDB(loader.db, obj.db)
     obj._client = obj.client
     obj.lookup = obj.allmodules.lookup
     obj.get_prefix = obj.allmodules.get_prefix

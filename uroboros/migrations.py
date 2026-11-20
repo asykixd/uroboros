@@ -56,7 +56,7 @@ def migrate(db: Database) -> int:
         return current
     for index in range(current, LATEST):
         log.info("Миграция БД: схема %d → %d", index, index + 1)
-        MIGRATIONS[index](db)
-        # After each step, so a crash mid-way resumes from the failed migration rather than the start.
-        db.set(MAIN_OWNER, SCHEMA_KEY, index + 1)
+        with db.transaction():
+            MIGRATIONS[index](db)
+            db.set(MAIN_OWNER, SCHEMA_KEY, index + 1)
     return LATEST

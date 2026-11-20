@@ -8,7 +8,7 @@ from uroboros import utils
 from uroboros.database import MAIN_OWNER, Database
 from uroboros.decorators import CommandInfo
 from uroboros.dispatcher import EDIT_COMMANDS_KEY, Dispatcher
-from uroboros.loader import Command, Loader
+from uroboros.loader import Command, Loader, Registration
 
 
 class EditedMessage:
@@ -40,6 +40,7 @@ def make(tmp_path):
         await utils.answer(message, "<b>pong</b>")
 
     command = Command(CommandInfo("ping", (), ""), ping, module=SimpleNamespace(name="Demo"))
+    loader._registrations[id(command.module)] = Registration("demo", "", False)
     dispatcher.resolve = lambda name: command if name == "ping" else None
     return dispatcher, calls, db
 
@@ -71,7 +72,7 @@ def test_bot_reply_that_looks_like_a_command_is_ignored(tmp_path):
         calls.append(message.raw_text)
         await utils.answer(message, ".ping")
 
-    command = Command(CommandInfo("ping", (), ""), echo, module=SimpleNamespace(name="Demo"))
+    command = Command(CommandInfo("ping", (), ""), echo, module=dispatcher.resolve("ping").module)
     dispatcher.resolve = lambda name: command
     edit(dispatcher, EditedMessage(".ping again", msg_id=3))
     edit(dispatcher, EditedMessage(".ping", msg_id=3))

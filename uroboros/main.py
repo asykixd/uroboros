@@ -10,12 +10,28 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
-from . import __version__, dashboard, guard, healthcheck, logs, migrations, utils, web
+from . import (
+    __version__,
+    artifacts,
+    backup,
+    dashboard,
+    guard,
+    healthcheck,
+    logs,
+    maintenance,
+    migrations,
+    utils,
+    web,
+    worker_deps,
+    worker_runtime,
+)
 from .client import UroborosClient, login, make_client
 from .config import Config, get_data_dir, load_config
 from .database import Database
-from .dispatcher import Dispatcher
+from .dispatcher import Dispatcher, parse_command
+from .errors import LoadError
 from .inline import InlineManager
 from .loader import Loader
 from .lock import InstanceLock
@@ -101,6 +117,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="uroboros", description="Модульный юзербот для Telegram")
     parser.add_argument("--cli", action="store_true", help="входить через консоль, а не через веб-панель")
     parser.add_argument(
+        "--extensions",
+        choices=("isolated", "compatibility"),
+        default=os.environ.get("UROBOROS_EXTENSIONS", "isolated"),
+        help="режим сторонних расширений",
+    )
+    parser.add_argument(
+        "--worker-image",
+        default=os.environ.get("UROBOROS_WORKER_IMAGE", worker_runtime.BASE_IMAGE),
+        help="локальный Docker-образ процесса расширений",
+    )
+    local = parser.add_mutually_exclusive_group()
+    local.add_argument("--plan-worker-deps", type=Path, metavar="LOCK", help="показать план зависимостей worker")
+    local.add_argument("--prepare-worker-deps", type=Path, metavar="LOCK", help="собрать образ по утверждённому lock")
+    local.add_argument("--export-full-backup", type=Path, metavar="ARCHIVE", help="создать полный локальный бэкап")
+    local.add_argument(
+        "--restore-full-backup", type=Path, metavar="ARCHIVE", help="восстановить полный локальный бэкап"
+    )
+    parser.add_argument(
         "--host",
         default=os.environ.get("UROBOROS_WEB_HOST", web.DEFAULT_HOST),
         help="адрес веб-панели первого входа (по умолчанию 127.0.0.1)",
@@ -115,7 +149,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--dashboard",
         action="store_true",
         default=os.environ.get("UROBOROS_DASHBOARD", "").lower() in ("1", "true", "yes", "on"),
-        help="панель состояния в браузере после входа (только чтение, ссылка с токеном в консоли)",
+        help="панель состояния после входа, одноразовая ссылка в приватном файле",
     )
     parser.add_argument(
         "--dashboard-host",
@@ -128,7 +162,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=int(os.environ.get("UROBOROS_DASHBOARD_PORT", dashboard.DEFAULT_PORT)),
         help="порт панели состояния (по умолчанию 8081)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.extensions not in ("isolated", "compatibility"):
+        parser.error("UROBOROS_EXTENSIONS must be isolated or compatibility")
+    return args
+
+
+def _full_backup(args: argparse.Namespace, data_dir: Path) -> None:
+    db_path = data_dir / "uroboros.db"
+    if args.export_full_backup is not None and not db_path.is_file():
+        raise backup.BackupError("Нет базы данных для бэкапа")
+    modules_dir = data_dir / "modules"
+    db = Database(db_path)
+    try:
+        artifacts.recover(modules_dir, db)
+        backup.recover(db, modules_dir)
+        if args.export_full_backup is not None:
+            data = backup.create(db, modules_dir, full=True)
+            fd = os.open(args.export_full_backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as file:
+                file.write(data)
+            print("Полный бэкап создан")
+        else:
+            with args.restore_full_backup.open("rb") as file:
+                data = file.read(backup.MAX_FULL_ARCHIVE + 1)
+            backup.restore(data, db, modules_dir, full=True)
+            print("Полный бэкап восстановлен")
+    finally:
+        db.close()
 
 
 async def connect(args: argparse.Namespace) -> tuple[Config, UroborosClient]:
@@ -140,8 +201,13 @@ async def connect(args: argparse.Namespace) -> tuple[Config, UroborosClient]:
     client = None
     if config is not None:
         client = make_client(config)
-        await client.connect()
-        authorized = await client.is_user_authorized()
+        try:
+            await client.connect()
+            authorized = await client.is_user_authorized()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await client.disconnect()
+            raise
         if authorized or args.cli:
             if not authorized and not interactive:
                 await client.disconnect()
@@ -151,43 +217,64 @@ async def connect(args: argparse.Namespace) -> tuple[Config, UroborosClient]:
 
 
 async def run(args: argparse.Namespace) -> None:
-    config, client = await connect(args)
-    db = Database(config.db_path)
-    migrations.migrate(db)
-    loader = Loader(client, db, config.modules_dir)
-    client.limiter = loader.ratelimit
-    loader.ratelimit.on_freeze = lambda name, settings: notify_frozen(client, name, settings)
-    client.guard = loader.guard
-    loader.guard.on_block = lambda name, action: notify_blocked(client, name, action)
-    guard.activate(loader.guard)
-    inline = InlineManager(client, db)
-    inline.loader = loader
-    loader.inline = inline
-    panel = None
     try:
-        await login(client)
-        me = await client.get_me()
-        loader.security.me_id = me.id
-        log.info("Uroboros %s, аккаунт: %s (id %s)", __version__, me.first_name, me.id)
+        config, client = await connect(args)
+    except (ConnectionError, asyncio.TimeoutError) as error:
+        raise healthcheck.TelegramUnavailable("Telegram временно недоступен") from error
+    db = Database(config.db_path)
+    try:
+        async with contextlib.AsyncExitStack() as cleanup:
+            cleanup.callback(db.close)
+            cleanup.callback(guard.activate, None)
+            cleanup.push_async_callback(client.disconnect)
+            artifacts.recover(config.modules_dir, db)
+            backup.recover(db, config.modules_dir)
+            healthcheck.snapshot_database(config.data_dir, db)
+            migrations.migrate(db)
+            loader = Loader(client, db, config.modules_dir)
+            loader.extension_mode = args.extensions
+            loader.worker_image = args.worker_image
+            client.limiter = loader.ratelimit
+            loader.ratelimit.on_freeze = lambda name, settings: notify_frozen(client, name, settings)
+            client.guard = loader.guard
+            loader.guard.on_block = lambda name, action: notify_blocked(client, name, action)
+            guard.activate(loader.guard)
+            inline = InlineManager(client, db)
+            inline.loader = loader
+            loader.inline = inline
+            cleanup.push_async_callback(inline.stop)
+            cleanup.push_async_callback(shutdown, loader)
 
-        await inline.start()
-        dispatcher = Dispatcher(client, db, loader)
-        await loader.load_all()
-        dispatcher.install()
-        handle_sigterm(client)
-        if args.dashboard:
-            panel = await dashboard.start(loader, args.dashboard_host, args.dashboard_port)
-        healthcheck.confirm(config.data_dir, healthy=loader.get_module("System") is not None)
+            try:
+                await login(client)
+                me = await client.get_me()
+            except (ConnectionError, asyncio.TimeoutError) as error:
+                raise healthcheck.TelegramUnavailable("Telegram временно недоступен") from error
+            loader.security.me_id = me.id
+            log.info("Uroboros %s, аккаунт: %s (id %s)", __version__, me.first_name, me.id)
 
-        log.info("Готов. Префикс команд: %s", dispatcher.prefix)
-        await client.run_until_disconnected()
+            await inline.start()
+            dispatcher = Dispatcher(client, db, loader)
+            await loader.load_all()
+            dispatcher.install()
+            handle_sigterm(client)
+            if args.dashboard:
+                panel = await dashboard.start(loader, args.dashboard_host, args.dashboard_port)
+                if panel is not None:
+                    cleanup.push_async_callback(panel.cleanup)
+            if healthcheck.is_pending(config.data_dir):
+                command = dispatcher.resolve("update")
+                healthy = (
+                    migrations.version(db) == migrations.LATEST
+                    and command is not None
+                    and command.module is loader.get_module("System")
+                    and parse_command(f"{dispatcher.prefix}update", dispatcher.prefix) == ("update", "")
+                )
+                healthcheck.confirm(config.data_dir, healthy=healthy)
+
+            log.info("Готов. Префикс команд: %s", dispatcher.prefix)
+            await client.run_until_disconnected()
     finally:
-        if panel is not None:
-            await panel.cleanup()
-        await shutdown(loader)
-        await inline.stop()
-        await client.disconnect()
-        db.close()
         log.info("Остановлен")
 
 
@@ -210,11 +297,24 @@ def supervise() -> None:
 
 
 def main() -> None:
-    if utils.IS_WINDOWS and not os.environ.get(utils.SUPERVISED_ENV):
+    if len(sys.argv) > 1 and sys.argv[1] in maintenance.COMMANDS:
+        raise SystemExit(maintenance.run(sys.argv[1:], get_data_dir()))
+    args = parse_args(sys.argv[1:])
+    worker_lock = args.plan_worker_deps or args.prepare_worker_deps
+    if worker_lock is not None:
+        try:
+            approved = worker_deps.plan(worker_lock)
+            print(approved.describe(), flush=True)
+            if args.prepare_worker_deps is not None:
+                worker_deps.prepare(approved)
+        except LoadError as error:
+            raise SystemExit(str(error)) from error
+        return
+    full_backup = args.export_full_backup is not None or args.restore_full_backup is not None
+    if utils.IS_WINDOWS and not full_backup and not os.environ.get(utils.SUPERVISED_ENV):
         supervise()
         return
 
-    args = parse_args(sys.argv[1:])
     data_dir = get_data_dir()
     lock = InstanceLock(data_dir / "uroboros.lock")
     if not lock.acquire():
@@ -225,18 +325,28 @@ def main() -> None:
             + ". Два экземпляра с одной сессией мешают друг другу."
         )
 
-    logs.setup(data_dir / "uroboros.log")
-    # After .update/.dev this start is a trial: if it fails, the previous version comes back.
-    pending = healthcheck.begin(data_dir)
+    pending = None
     reason = None
     rolled_back = False
     try:
+        if full_backup:
+            try:
+                _full_backup(args, data_dir)
+            except (LoadError, OSError) as error:
+                raise SystemExit(str(error)) from error
+            return
+        logs.setup(data_dir / "uroboros.log")
+        pending = healthcheck.begin(data_dir)
         if pending is not None and pending.attempts > healthcheck.MAX_ATTEMPTS:
             reason = f"не дошла до готовности за {healthcheck.MAX_ATTEMPTS} запуска"
         else:
             asyncio.run(run(args))
     except KeyboardInterrupt:
         return
+    except healthcheck.TelegramUnavailable:
+        if pending is not None:
+            healthcheck.defer(data_dir, pending)
+        raise
     except Exception as e:
         if pending is None or not healthcheck.is_pending(data_dir):
             raise

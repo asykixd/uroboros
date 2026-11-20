@@ -55,8 +55,10 @@ Partially supported:
 
 ## Compatibility table
 
-[hikka-compat.md](hikka-compat.md) is built by `scripts/hikka_compat.py`: it downloads modules from popular repos
-and tries to load them. The script executes third-party code, so run it isolated, e.g. manually via GitHub Actions
-(the "Hikka compatibility" workflow). The job that runs modules has a read-only token; a separate job takes only
-`hikka-compat{,.ru}.md` from its artifact and opens a pull request into the branch the workflow was started from.
-The repository must allow GitHub Actions to create pull requests (Settings → Actions → General).
+Run the **Hikka compatibility** workflow manually in GitHub Actions. It downloads modules at the commits listed
+in `scripts/hikka_sources.json` and verifies the Git blob IDs. Each module runs in a disposable Linux container
+with a read-only root filesystem, no network, and CPU, memory, output, and time limits.
+
+A separate job validates the results against the input manifest and renders both Markdown tables. It uploads the
+report and, when **Open a pull request with the tables** is enabled, proposes the update to the workflow's branch.
+The repository must allow GitHub Actions to create pull requests for that option.

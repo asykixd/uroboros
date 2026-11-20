@@ -7,7 +7,7 @@ import subprocess
 import pytest
 from conftest import FakeMessage
 
-from uroboros import updater
+from uroboros import update_dependencies, updater
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="нужен git")
 CHECKS = {}  # ответы pip и проверки импорта
@@ -91,6 +91,7 @@ def test_refuses_same_branch_and_local_changes(repo):
 @pytest.fixture
 def system(builtin_loader, repo, monkeypatch):
     monkeypatch.setattr(updater, "is_git_checkout", lambda: True)
+    monkeypatch.setattr(update_dependencies, "installed", dict)
     monkeypatch.delenv("UROBOROS_DOCKER", raising=False)
     module = builtin_loader.get_module("system")
     module.restarted = False

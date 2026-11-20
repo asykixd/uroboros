@@ -24,6 +24,16 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev,docs]'
   `CHANGELOG.md` is generated from them with `python scripts/changelog.py` before a release.
 - Docs pages come in pairs: `page.md` (English) and `page.ru.md` (Russian). Update both.
 
+Regenerate the constraints for CI, the release build and the Docker image after changing dependencies.
+
+```bash
+uv pip compile pyproject.toml .github/ci-tools.in --all-extras --universal \
+  --python-version 3.10 --no-annotate --no-header --upgrade -o .github/constraints.txt
+```
+
+The release workflow expects a tag matching the package version and pointing to a commit on `master`. It publishes
+the source commit, file hashes, dependency constraints and a CycloneDX SBOM as attested assets.
+
 ## Modules
 
 Keep your modules in your own repo: copy [`templates/modules-repo/`](templates/modules-repo) (example module,

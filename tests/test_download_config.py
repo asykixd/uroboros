@@ -1,9 +1,7 @@
 import asyncio
-import io
 import json
 import os
 import stat
-import urllib.error
 
 import pytest
 
@@ -13,22 +11,32 @@ from uroboros.errors import LoadError
 API_HASH = "0123456789abcdef0123456789abcdef"
 
 
-class Response(io.BytesIO):
-    def __enter__(self):
+class Response:
+    def __init__(self, answer):
+        self.status = answer if isinstance(answer, int) else 200
+        self.headers = {}
+        self.content = self
+        self.answer = answer
+
+    async def __aenter__(self):
         return self
 
-    def __exit__(self, *exc):
-        self.close()
+    async def __aexit__(self, *exc):
+        pass
+
+    async def iter_chunked(self, size):
+        for position in range(0, len(self.answer), size):
+            yield self.answer[position : position + size]
 
 
 def serve(monkeypatch, answer):
-    def fake_open(request, timeout):
-        assert request.get_header("User-agent") == "Uroboros" and timeout == 30
+    def fake_open(session, url, *, allow_redirects):
+        assert session.headers["User-Agent"] == "Uroboros" and not allow_redirects
         if isinstance(answer, Exception):
             raise answer
         return Response(answer)
 
-    monkeypatch.setattr(download._opener, "open", fake_open)
+    monkeypatch.setattr(download.aiohttp.ClientSession, "get", fake_open)
 
 
 def test_download_source(monkeypatch):
@@ -40,9 +48,9 @@ def test_download_source(monkeypatch):
     ("answer", "error"),
     [
         (b"x" * (download.MAX_SIZE + 1), "больше 2 МБ"),
-        (urllib.error.HTTPError("u", 404, "nf", {}, None), "Не найдено"),
-        (urllib.error.HTTPError("u", 500, "err", {}, None), "HTTP 500"),
-        (OSError("сеть недоступна"), "сеть недоступна"),
+        (404, "Не найдено"),
+        (500, "HTTP 500"),
+        (OSError("сеть недоступна"), "Не удалось скачать"),
     ],
 )
 def test_download_errors(monkeypatch, answer, error):
@@ -57,10 +65,20 @@ def test_download_rejects_non_utf8(monkeypatch):
         asyncio.run(download.download_source("https://example.com/m.py"))
 
 
-def test_redirect_to_http_is_refused():
-    handler = download._HttpsOnlyRedirect()
-    with pytest.raises(LoadError, match="не на https"):
-        handler.redirect_request(None, None, 302, "Found", {}, "http://evil.example/m.py")
+@pytest.mark.parametrize("destination", ["http://example.com/m.py", "https://127.0.0.1/m.py", "https://[::1]/m.py"])
+def test_redirect_to_non_public_https_is_refused(monkeypatch, destination):
+    calls = []
+
+    def redirect(session, url, *, allow_redirects):
+        calls.append(url)
+        response = Response(302)
+        response.headers["Location"] = destination
+        return response
+
+    monkeypatch.setattr(download.aiohttp.ClientSession, "get", redirect)
+    with pytest.raises(LoadError, match=r"разрешены|внутренний"):
+        asyncio.run(download.download("https://example.com/m.py"))
+    assert calls == ["https://example.com/m.py"]
 
 
 @pytest.fixture

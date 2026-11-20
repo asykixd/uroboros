@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from ..errors import InlineError
-from .manager import InlineManager
+from .manager import CONFIRM_TTL, InlineManager
 from .types import InlineCall, InlineMessage, InlineQuery
 
 if TYPE_CHECKING:
@@ -47,6 +48,16 @@ class Inline:
     def _stem(self) -> str | None:
         return getattr(self._module, "_stem", None)
 
+    def _confirm_button(self, message: Any, text: str, callback: Callable, args: tuple = ()) -> dict:
+        initiator = self._manager.owner_id if message.out else getattr(message, "sender_id", None)
+        return {
+            "text": text,
+            "callback": callback,
+            "args": args,
+            "_initiator": initiator,
+            "_deadline": time.monotonic() + CONFIRM_TTL,
+        }
+
     @property
     def available(self) -> bool:
         """Бот запущен и формы можно отправлять."""
@@ -71,7 +82,7 @@ class Inline:
 
         Колбэки работают так же, как в формах, и снимаются при выгрузке модуля.
         """
-        return self._manager.markup(buttons, stem=self._stem, always_allow=always_allow)
+        return self._manager.markup(buttons, stem=self._stem, always_allow=always_allow, owner=self._module)
 
     async def form(
         self,
@@ -86,7 +97,9 @@ class Inline:
 
         ``photo`` — ссылка на картинку, тогда ``text`` становится подписью.
         """
-        return await self._manager.form(message, text, buttons, stem=self._stem, photo=photo, always_allow=always_allow)
+        return await self._manager.form(
+            message, text, buttons, stem=self._stem, photo=photo, always_allow=always_allow, owner=self._module
+        )
 
     async def list(
         self,
@@ -97,7 +110,9 @@ class Inline:
         always_allow: list[int] | tuple[int, ...] = (),
     ) -> InlineMessage:
         """Форма со страницами ``pages``, листается кнопками ◀ ▶."""
-        return await self._manager.list(message, pages, buttons=buttons, stem=self._stem, always_allow=always_allow)
+        return await self._manager.list(
+            message, pages, buttons=buttons, stem=self._stem, always_allow=always_allow, owner=self._module
+        )
 
     async def gallery(
         self,
@@ -110,5 +125,5 @@ class Inline:
     ) -> InlineMessage:
         """Галерея: список ссылок на картинки (◀ ▶) или async-функция, которая отдаёт новую ссылку («Ещё»)."""
         return await self._manager.gallery(
-            message, photos, caption, buttons=buttons, stem=self._stem, always_allow=always_allow
+            message, photos, caption, buttons=buttons, stem=self._stem, always_allow=always_allow, owner=self._module
         )

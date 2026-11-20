@@ -1,8 +1,8 @@
 # Установка
 
-Uroboros работает везде, где есть Python 3.10+. При первом запуске он пишет в консоль ссылку на
-веб-панель входа: там вводятся `api_id` и `api_hash` (их выдают на https://my.telegram.org/apps),
-номер, код и пароль 2FA — или сканируется QR-код. Вход в консоли: `--cli`.
+Uroboros требует Python 3.10+. При первом запуске откройте в браузере одноразовую ссылку из файла
+`data/.service/login-url.txt`. Введите `api_id` и `api_hash` с https://my.telegram.org/apps и войдите по номеру
+телефона или QR-коду. Для входа через консоль используйте `--cli`.
 
 Данные лежат в `data/` рядом с программой (путь меняется переменной `UROBOROS_DATA`).
 Там сессия Telegram: это доступ к аккаунту, не показывайте её никому.
@@ -12,12 +12,41 @@ Uroboros работает везде, где есть Python 3.10+. При пе�
 | Параметр | Что делает |
 |---|---|
 | `--cli` | вход в консоли вместо веб-панели |
+| `--extensions`, `UROBOROS_EXTENSIONS` | `isolated` (по умолчанию) запускает поддерживаемые сторонние модули в отдельных контейнерах. `compatibility` запускает старые модули в процессе юзербота |
+| `--worker-image` | локальный образ для изолированных расширений (по умолчанию `uroboros-worker:local`) |
 | `--host`, `--port` | адрес веб-панели входа (по умолчанию `127.0.0.1:8080`), или `UROBOROS_WEB_HOST`, `UROBOROS_WEB_PORT` |
-| `--dashboard` | панель состояния после входа, только чтение: модули, проблемы загрузки, inline-бот, последние логи. Выключена по умолчанию, или `UROBOROS_DASHBOARD=1`; ссылка со случайным токеном печатается в консоль при каждом запуске |
+| `--dashboard` | панель состояния после входа с модулями, ошибками загрузки, статусом inline-бота и свежими логами. Выключена по умолчанию, включается также через `UROBOROS_DASHBOARD=1`. Ссылка в `data/.service/dashboard-url.txt` |
 | `--dashboard-host`, `--dashboard-port` | адрес панели состояния (по умолчанию `127.0.0.1:8081`), или `UROBOROS_DASHBOARD_HOST`, `UROBOROS_DASHBOARD_PORT`. На странице видны логи: держите её на localhost и заходите через SSH-туннель |
 | `UROBOROS_DATA` | каталог данных (по умолчанию `./data`) |
 | `UROBOROS_API_ID`, `UROBOROS_API_HASH` | данные приложения Telegram вместо `config.json` |
 | `UROBOROS_BOT_TOKEN` | свой inline-бот вместо созданного автоматически |
+| `UROBOROS_WEB_ORIGIN`, `UROBOROS_DASHBOARD_ORIGIN` | HTTPS-адрес соответствующей панели за TLS-прокси, например `https://bot.example.org` |
+
+## Изолированные расширения
+
+На машине с Docker в режиме Linux-контейнеров соберите образ из той же версии Uroboros, которую запускаете.
+
+```bash
+docker build --target worker --tag uroboros-worker:local .
+```
+
+Поддерживаются нативные команды, их фильтры, методы жизненного цикла и собственные настройки в JSON.
+Строка `# meta broker: reply` разрешает команде отправить один ответ обычным текстом. Контейнер запускается
+без сети, каталога данных и учётных данных Telegram. Лимиты действуют и при принудительной установке.
+Подробнее в разделе [о защите во время работы](security.ru.md#защита-во-время-работы).
+
+Для нативных модулей с дополнительными пакетами Python подготовьте образ из локального lock-файла. Укажите
+прямые и транзитивные зависимости в формате `name==version --hash=sha256:<хеш wheel>`. Сверьте хеши
+выбранных файлов перед сборкой. Команда подготовки выведет имя образа для `--worker-image`.
+
+```bash
+uroboros --plan-worker-deps requirements.lock
+uroboros --prepare-worker-deps requirements.lock
+```
+
+Для Hikka, watchers, inline-обработчиков, фоновых циклов и доступа к полному клиенту Telegram используйте
+`--extensions compatibility`. В поставляемой конфигурации Compose переменная `UROBOROS_EXTENSIONS=compatibility`
+включает доверенные сторонние модули внутри контейнера приложения. Сокет Docker находится за его пределами.
 
 ## Обновление
 
@@ -28,7 +57,11 @@ Uroboros работает везде, где есть Python 3.10+. При пе�
 После перезапуска новая версия работает «на испытании», пока не будет готова (модули загружены, команды
 принимаются). Если запуск упал или бот не дошёл до готовности за 2 запуска (например, его убили и перезапустил
 systemd), ставится прежняя версия и бот перезапускается в неё; причина приходит в «Избранное». То же для
-`.dev on` / `.dev off`. Метка испытания — `data/update-pending.json`.
+`.dev on` / `.dev off`. Подписанная метка испытания и зашифрованный снимок БД до миграции хранятся в
+`data/.service/`. Временный сбой соединения с Telegram приостанавливает испытание. При откате Uroboros
+возвращает предыдущую версию, сохранённые wheel-пакеты зависимостей и БД в состоянии до миграции.
+Перед обновлением Uroboros собирает эти wheel-пакеты из установленных файлов. При откате используются
+локальные копии, доступные без сети.
 
 - `.update channel beta` — каждый коммит в ветке, на которой стоит бот (по умолчанию): `master` — стабильная,
   `dev` — разработка;
@@ -62,11 +95,50 @@ cd uroboros && bin/uroboros
 последний коммит `dev` архивом с GitHub, и дальше `.update` следит за коммитами `dev`; `.dev off` возвращает
 последний релиз с PyPI.
 
+## Локальное обслуживание
+
+Выполняйте команды из той же установки с тем же `UROBOROS_DATA`.
+
+```bash
+uroboros doctor --json
+uroboros modules verify
+uroboros modules plan ./weather.py --against weather
+uroboros backup verify ./backup.zip
+uroboros backup restore ./backup.zip
+```
+
+`doctor` проверяет целостность и версию схемы SQLite и показывает последние успешные бэкапы.
+`modules verify` сверяет локальные файлы с одобренными хешами. `modules plan` читает исходник и показывает,
+как его полномочия отличаются от установленного модуля. Обе команды работают без исполнения исходников.
+
+Предварительный просмотр восстановления показывает затронутые настройки и файлы и выводит SHA-256 архива.
+Остановите Uroboros и добавьте к команде `--apply --sha256 <проверенный хеш>`, чтобы восстановить архив.
+Предыдущие данные сохраняются в зашифрованном бэкапе `data/.service/restore-previous.urb`.
+Храните `data/.service/state.key` приватно. Этот ключ нужен для чтения локальных полных бэкапов.
+В Telegram ответьте на архив командой `.restore` для просмотра и `.restore -f` для применения.
+
 ## Linux и VPS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/asykixd/uroboros/master/install.sh | sh
+git clone https://github.com/asykixd/uroboros "$HOME/uroboros"
+sh "$HOME/uroboros/install.sh"
 ```
+
+### Установка с проверкой релиза
+
+Для релизов с файлами `install.sh` и `release.json` войдите в GitHub CLI. Укажите тег выбранного релиза и
+выполните команды в каталоге для скачанных файлов.
+
+```bash
+tag=vX.Y.Z
+gh release download "$tag" --repo asykixd/uroboros --pattern install.sh --pattern release.json
+gh attestation verify install.sh --repo asykixd/uroboros \
+  --signer-workflow asykixd/uroboros/.github/workflows/publish.yml \
+  --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+sh install.sh --release-manifest release.json
+```
+
+Установщик проверяет аттестацию манифеста и хеш скрипта, затем переключает checkout на указанный в манифесте коммит.
 
 Скрипт проверит Python и git, склонирует репозиторий в `~/uroboros` (другой каталог — `UROBOROS_DIR`),
 создаст виртуальное окружение и запустит бота. На Debian/Ubuntu может понадобиться
@@ -78,7 +150,7 @@ curl -fsSL https://raw.githubusercontent.com/asykixd/uroboros/master/install.sh 
 ssh -L 8080:127.0.0.1:8080 пользователь@сервер
 ```
 
-и перейдите по ссылке из консоли у себя в браузере.
+и откройте у себя в браузере одноразовую ссылку из файла `data/.service/login-url.txt` на сервере.
 
 ### Служба systemd
 
@@ -101,7 +173,8 @@ sudo loginctl enable-linger $USER
 ## Termux (Android)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/asykixd/uroboros/master/install.sh | sh
+git clone https://github.com/asykixd/uroboros "$HOME/uroboros"
+sh "$HOME/uroboros/install.sh"
 ```
 
 В Termux скрипт поставит `python`, `git` и `rust`: Rust нужен, чтобы собрать `pydantic-core` для inline-бота,
@@ -117,14 +190,23 @@ Termux:Boot запускает бота без терминала, поэтом�
 
 ## Docker
 
+На Linux перед первым запуском Compose создайте в каталоге проекта приватный каталог данных с владельцем
+UID/GID 10001, например командой `sudo install -d -m 700 -o 10001 -g 10001 ./data`.
+
 ```bash
 git clone https://github.com/asykixd/uroboros && cd uroboros
 docker compose up -d
 docker compose logs -f
 ```
 
-Ссылка на панель входа появится в логах; панель доступна только с этой машины (`127.0.0.1:8080`).
-Данные — в `./data`. Обновление: `git pull && docker compose up -d --build` (`.update` в Docker не работает).
+Контейнер приложения по умолчанию запускается с UID/GID 10001. На Linux назначьте выделенному каталогу
+данных владельца с этими идентификаторами. Для каталога, принадлежащего отдельной учётной записи на хосте,
+задайте её числовые идентификаторы через `UROBOROS_UID` и `UROBOROS_GID`. Перед пересборкой старой
+установки с файлами от root остановите её и перенесите владение каталогом данных. Для стандартного
+`./data` выполните из каталога Compose `sudo chown -R 10001:10001 ./data` и `sudo chmod 700 ./data`.
+
+Откройте ссылку из `./data/.service/login-url.txt`. Compose публикует панель входа на `127.0.0.1:8080`.
+Для обновления выполните `git pull && docker compose up -d --build`.
 
 **Готовый образ.** Каждый релиз публикуется в GHCR для amd64 и arm64 как `ghcr.io/asykixd/uroboros:X.Y.Z` и
 `:latest`, исходники не нужны:
@@ -140,6 +222,11 @@ docker logs -f uroboros
 
 ## Windows
 
+Используйте приватный каталог `UROBOROS_DATA` под учётной записью, которая запускает Uroboros.
+В окне **Свойства → Безопасность → Дополнительно** проверьте наследуемые разрешения и предоставьте
+этой учётной записи доступ к каталогу, его папкам и файлам. Сохраните административный доступ,
+необходимый для восстановления в вашей системе.
+
 1. Поставьте [Python 3.10+](https://www.python.org/downloads/) (галочка «Add python.exe to PATH») и [Git](https://git-scm.com/download/win).
 2. В PowerShell:
 
@@ -151,14 +238,14 @@ python -m venv .venv
 .venv\Scripts\python -m uroboros
 ```
 
-Откройте ссылку из консоли в браузере. Окно консоли должно оставаться открытым: `.restart` и `.update`
-перезапускают бота в нём же.
+Откройте ссылку из `data\.service\login-url.txt` в браузере. Оставьте окно консоли открытым для `.restart` и `.update`.
 
 ## macOS
 
 ```bash
 brew install python git
-curl -fsSL https://raw.githubusercontent.com/asykixd/uroboros/master/install.sh | sh
+git clone https://github.com/asykixd/uroboros "$HOME/uroboros"
+sh "$HOME/uroboros/install.sh"
 ```
 
 Или вручную, как на Linux: `git clone`, `python3 -m venv .venv`, `.venv/bin/pip install -e .`, `.venv/bin/python -m uroboros`.

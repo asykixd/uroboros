@@ -3,7 +3,7 @@ import asyncio
 import pytest
 from conftest import FakeMessage
 
-from uroboros import download
+from uroboros import download, github
 from uroboros.loader import LoadError, MissingModulesError, parse_requires_modules, same_module_url
 
 RAW = "https://raw.githubusercontent.com/someone/mods/HEAD"
@@ -76,24 +76,27 @@ def test_core_refuses_module_with_missing_dependency(builtin_loader):
 def test_dlm_installs_dependency_chain(builtin_loader, monkeypatch):
     loader = builtin_loader
     approve_repo(loader)
+    sha = "1" * 40
+    monkeypatch.setattr(github, "resolve_commit", lambda repo, ref: sha)
+    raw = RAW.replace("/HEAD", f"/{sha}")
     downloads = serve(
         monkeypatch,
         {
-            f"{RAW}/top.py": module("top", "someone/mods/mid", "someone/mods/base"),
-            f"{RAW}/mid.py": module("mid", "someone/mods/base"),
-            f"{RAW}/base.py": module("base"),
+            f"{raw}/top.py": module("top", "someone/mods/mid", "someone/mods/base"),
+            f"{raw}/mid.py": module("mid", "someone/mods/base"),
+            f"{raw}/base.py": module("base"),
         },
     )
     text = run_command(loader, ".dlm someone/mods/top")
     assert text.count("✅") == 3 and "Модуль Top загружен" in text
     assert list(loader.installed()) == ["base", "mid", "top"]  # dependencies first, base downloaded once
-    assert downloads == [f"{RAW}/top.py", f"{RAW}/mid.py", f"{RAW}/base.py"]
+    assert downloads == [f"{raw}/top.py", f"{raw}/mid.py", f"{raw}/base.py"]
 
     # Already installed dependencies aren't downloaded again.
     asyncio.run(loader.uninstall("Top"))
     downloads.clear()
     assert run_command(loader, ".dlm someone/mods/top").startswith("✅")
-    assert downloads == [f"{RAW}/top.py"]
+    assert downloads == [f"{raw}/top.py"]
 
 
 def test_dlm_rejects_dependency_cycle(builtin_loader, monkeypatch):
@@ -109,6 +112,22 @@ def test_dlm_rejects_dependency_cycle(builtin_loader, monkeypatch):
     with pytest.raises(LoadError, match=r"Циклическая зависимость модулей: .*/a\.py → .*/b\.py → .*/a\.py"):
         run_command(loader, ".dlm someone/mods/a")
     assert loader.installed() == {}
+
+
+def test_failed_batch_leaves_no_new_dependency(builtin_loader, monkeypatch):
+    loader = builtin_loader
+    broken = module("top", "someone/mods/base").replace(
+        "    @command",
+        "    async def on_dlmod(self):\n        self.set('partial', True)\n"
+        "        raise RuntimeError('broken hook')\n\n    @command",
+    )
+    serve(monkeypatch, {f"{RAW}/top.py": broken, f"{RAW}/base.py": module("base")})
+    with pytest.raises(LoadError, match="broken hook"):
+        run_command(loader, ".dlm -f someone/mods/top")
+    assert loader.installed() == {}
+    assert loader.get_command("base") is None and loader.get_command("top") is None
+    assert loader.db.get("Top", "partial") is None
+    assert not list(loader.modules_dir.glob("*.py"))
 
 
 def test_untrusted_dependency_needs_confirmation(builtin_loader, monkeypatch):

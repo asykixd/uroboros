@@ -143,8 +143,8 @@ def test_restore_refuses_dangerous_modules(builtin_loader):
         class file:
             size = len(data)
 
-        async def download_media(self, _):
-            return data
+        async def download_media(self, file):
+            file.write(data)
 
     restarted = []
 
@@ -167,16 +167,20 @@ def test_tampered_module_file(builtin_loader, caplog):
 
     path.write_text(SAFE.replace("pass", "return 1"), encoding="utf-8")
     asyncio.run(loader.reload_all())
-    assert loader.get_module("demo") is not None and "изменён не через Uroboros" in caplog.text
+    assert loader.get_module("demo") is None and "изменён не через Uroboros" in caplog.text
 
     path.write_text(STEALER, encoding="utf-8")
     asyncio.run(loader.reload_all())
-    assert loader.get_module("demo") is None and "опасный код" in caplog.text
+    assert loader.get_module("demo") is None and "изменён не через Uroboros" in caplog.text
 
     # Переустановка через Uroboros — новый хеш, модуль снова грузится.
     asyncio.run(loader.install(STEALER, "https://example.com/demo.py", force=True))
     asyncio.run(loader.reload_all())
     assert loader.get_module("demo") is not None
+    loader.db.delete("uroboros.loader", "hashes")
+    asyncio.run(loader.reload_all())
+    assert loader.get_module("demo") is None
+    assert "нет одобренного SHA-256" in loader.failures["demo"]
 
 
 def test_permissions_compared_with_code():

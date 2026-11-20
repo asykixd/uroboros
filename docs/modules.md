@@ -8,6 +8,8 @@ Install your module: send the file to any chat and reply to it with `.lm`, or us
 
 ## Minimal module
 
+This example uses the HTML reply and formatting API in compatibility mode. See the isolated version below.
+
 ```python
 from uroboros import Module, command, utils
 
@@ -24,6 +26,26 @@ class Hello(Module):
 
 The module name is the class name (or the `name` attribute). All classes in one file are installed, updated and
 removed together.
+
+## Isolated native commands
+
+Use one `Module` class and declare the reply capability if the command needs to answer.
+
+```python
+# meta broker: reply
+from uroboros import Module, command, utils
+
+
+class Hello(Module):
+    @command("hello")
+    async def hello(self, message):
+        name = utils.get_args_raw(message) or "world"
+        await message.reply(f"Hello, {name}!")
+```
+
+The command receives its text and message flags. `self.get` and `self.set` store the module's own JSON
+values. Replies go through the host as plain text. The larger API described below is available in
+compatibility mode. See [worker setup](install.md#isolated-extensions).
 
 ## File header
 
@@ -43,7 +65,7 @@ Comments at the top of the file are read before the code runs:
 | `# meta <key>: <value>` | metadata; `developer` and `version` show in `.help module` |
 | `# meta permissions: network, files` | what the module needs: `network`, `files`, `env` (environment variables), `processes` (shell commands), `exec` (executing code from strings), or `none`. Shown before install; undeclared usage triggers a warning. At runtime undeclared `network`, `files` and `processes` are blocked ([details](security.md#declared-permissions)). Without the header nothing is limited. `# permissions:` works too |
 | `# requires_uroboros: 0.2` | minimum core version. On older versions the module won't load and the user is told to update |
-| `# requires: package ...` | pip packages, installed only if an import fails, one attempt |
+| `# requires: package ...` | Python packages checked against installed versions before the module runs |
 | `# requires_module: owner/repo/name ...` | other modules this one needs (`owner/repo/path` or an https URL). `.dlm` and `.lm` download the missing ones and install them first, with the same scan and confirmation rules; a cycle is an error. Matching ignores the GitHub branch or commit |
 
 ## Lifecycle
@@ -254,7 +276,7 @@ async def on_load(self):
 
 An aiogram 3 bot runs alongside the userbot. On first run Uroboros creates it via @BotFather and enables inline
 mode. If @BotFather refuses (for example, the account already has 20 bots), Uroboros doesn't retry on
-every start: run `.inlinebot new` or use your own bot with `.inlinebot <token>` or `UROBOROS_BOT_TOKEN`. Modules use it to show messages with buttons.
+every start. Run `.inlinebot new` or set `UROBOROS_BOT_TOKEN` on the host to use your own bot. Modules use it to show messages with buttons.
 
 ```python
 @command("counter")

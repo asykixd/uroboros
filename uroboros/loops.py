@@ -90,7 +90,8 @@ class Loop:
 
     async def __call__(self) -> Any:
         """Один вызов вне расписания."""
-        return await self.func()
+        with module_context(self.module):
+            return await self.func()
 
     async def _run(self) -> None:
         if self.info.wait_before:

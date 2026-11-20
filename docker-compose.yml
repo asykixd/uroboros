@@ -1,9 +1,13 @@
-# Start:  docker compose up -d && docker compose logs -f   (login panel link is in the logs)
+# Start: docker compose up -d (open the link in ./data/.service/login-url.txt)
 # Update: git pull && docker compose up -d --build
 services:
   uroboros:
     build: .
     restart: unless-stopped
+    user: "${UROBOROS_UID:-10001}:${UROBOROS_GID:-10001}"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ./data:/data
     ports:
@@ -13,3 +17,4 @@ services:
       - UROBOROS_API_ID
       - UROBOROS_API_HASH
       - UROBOROS_BOT_TOKEN
+      - UROBOROS_EXTENSIONS

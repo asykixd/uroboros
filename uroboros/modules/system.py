@@ -306,9 +306,11 @@ class System(Module):
     @command("restart", access="owner", emoji="🔄")
     async def restart(self, message):
         """— restart the userbot"""
-        msg = await utils.answer(message, self.strings("restarting"))
-        self.db.set("restart", [msg.chat_id, msg.id, time.time()])
-        await utils.restart(self.client)
+        try:
+            msg = await asyncio.wait_for(utils.answer(message, self.strings("restarting")), timeout=5)
+            self.db.set("restart", [msg.chat_id, msg.id, time.time()])
+        finally:
+            await utils.restart(self.client)
 
     @command("update", access="owner", emoji="🆕")
     async def update(self, message):
@@ -346,12 +348,8 @@ class System(Module):
 
         text = self._changelog(update)
         if self.inline.available:
-            buttons = [
-                [
-                    {"text": self.strings("btn_update"), "callback": self._install_pressed, "args": (update,)},
-                    self._cancel,
-                ]
-            ]
+            confirm = self.inline._confirm_button(message, self.strings("btn_update"), self._install_pressed, (update,))
+            buttons = [[confirm, self._cancel]]
             try:
                 await self.inline.form(message, text, buttons)
                 return
@@ -388,7 +386,9 @@ class System(Module):
     async def _install(self, update, report, message):
         await report(self.strings("installing"))
         action = (
-            updater.install(update) if updater.is_git_checkout() else updater.install_pip(update, uroboros.__version__)
+            updater.install(update, data_dir=self._data_dir)
+            if updater.is_git_checkout()
+            else updater.install_pip(update, uroboros.__version__, data_dir=self._data_dir)
         )
         await self._apply(action, report, message, self.strings("updated"), update.label)
 
@@ -476,7 +476,8 @@ class System(Module):
         text = self._switch_text(target)
         if self.inline.available:
             label = self.strings("btn_to_dev") if target.branch == "dev" else self.strings("btn_to_master")
-            buttons = [[{"text": label, "callback": self._switch_pressed, "args": (target,)}, self._cancel]]
+            confirm = self.inline._confirm_button(message, label, self._switch_pressed, (target,))
+            buttons = [[confirm, self._cancel]]
             try:
                 await self.inline.form(message, text, buttons)
                 return
@@ -506,7 +507,11 @@ class System(Module):
 
     async def _switch(self, target, report, message):
         async def action():
-            rollback = await (updater.switch(target) if updater.is_git_checkout() else updater.switch_pip(target))
+            rollback = await (
+                updater.switch(target, data_dir=self._data_dir)
+                if updater.is_git_checkout()
+                else updater.switch_pip(target, data_dir=self._data_dir)
+            )
             if target.branch == "dev":
                 self.db.set("channel", "beta")  # stable means master tags; dev has none
             return rollback

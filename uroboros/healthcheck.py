@@ -12,17 +12,22 @@ arbitrary programs at the next start.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
-import re
+import sqlite3
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import updater
+from cryptography.exceptions import InvalidTag
+
+from . import processes, service_state, update_dependencies, updater
+from .database import Database
 
 log = logging.getLogger(__name__)
 
@@ -30,12 +35,18 @@ MARKER = "update-pending.json"
 NOTICE = "update-rolled-back.json"
 MAX_ATTEMPTS = 2
 STEP_TIMEOUT = 900
-_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_PIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*==[A-Za-z0-9][A-Za-z0-9.+!-]*$")
+_PURPOSE = b"update-pending-v1"
+_STATE_LIMIT = 16 * 1024
+_DB_SNAPSHOT = "update-database.urb"
+_DB_LIMIT = 50 * 1024 * 1024
 
 
 class UnhealthyError(RuntimeError):
     """The new version started, but without what it needs to work (and to update again)."""
+
+
+class TelegramUnavailable(ConnectionError):
+    """Startup has not reached a point where a release can be assessed."""
 
 
 @dataclass
@@ -44,49 +55,113 @@ class Pending:
     previous: str  # version to return to
     target: str  # what was installed, as shown to the user
     attempts: int = 0
+    installation: str = ""
 
 
 def _valid(rollback: updater.Rollback) -> bool:
+    if not all(isinstance(value, str) for value in asdict(rollback).values()):
+        return False
+    if rollback.dependencies and not update_dependencies.DIGEST.fullmatch(rollback.dependencies):
+        return False
     if rollback.kind == "git":
-        return bool(_SHA_RE.match(rollback.ref)) or rollback.ref in updater.BRANCHES
+        return bool(updater.SHA_RE.fullmatch(rollback.ref)) and rollback.branch in (*updater.BRANCHES, "")
     if rollback.kind == "pip":
-        return bool(_PIN_RE.match(rollback.ref) or updater.ARCHIVE_RE.match(rollback.ref))
+        return updater.official_spec(rollback.ref) and bool(rollback.wheel and rollback.digest)
     return False
 
 
 def _write(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
-    os.replace(tmp, path)
+    service_state.atomic_write(path, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+def _marker(data_dir: Path) -> Path:
+    return service_state.directory(data_dir) / MARKER
+
+
+def _git_output(*args: str) -> str:
+    try:
+        result = subprocess.run(
+            ("git", "-C", str(updater.REPO_DIR), *args),
+            capture_output=True,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.decode(errors="replace").strip()
+
+
+def _identity(kind: str) -> str | None:
+    if kind == "git" and updater.is_git_checkout():
+        official = updater.GITHUB_REPO
+        remotes = {f"https://github.com/{official}", f"git@github.com:{official}", f"ssh://git@github.com/{official}"}
+        remote = _git_output("remote", "get-url", "origin").rstrip("/").removesuffix(".git")
+        head = _git_output("rev-parse", "--verify", "HEAD")
+        branch = _git_output("rev-parse", "--abbrev-ref", "HEAD")
+        if remote in remotes and updater.SHA_RE.fullmatch(head) and branch:
+            return f"{updater.REPO_DIR.resolve()}:{branch}:{head}"
+    if kind == "pip" and not updater.is_git_checkout():
+        spec = updater.official_installation()
+        if spec:
+            return f"{Path(sys.prefix).resolve()}:{spec}"
+    return None
+
+
+def _payload(record: dict) -> bytes:
+    return json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _save(data_dir: Path, pending: Pending) -> None:
+    record = asdict(pending)
+    signature = service_state.sign(data_dir, _PURPOSE, _payload(record))
+    _write(_marker(data_dir), {"record": record, "signature": signature})
 
 
 def arm(data_dir: Path, rollback: updater.Rollback, previous: str, target: str) -> None:
     """Called right before restarting into a freshly installed version."""
     if not _valid(rollback):
-        raise ValueError(f"Bad rollback target: {rollback}")
-    data = {"kind": rollback.kind, "ref": rollback.ref, "previous": previous, "target": target, "attempts": 0}
-    _write(Path(data_dir) / MARKER, data)
+        raise ValueError("Invalid rollback target")
+    installation = _identity(rollback.kind)
+    if installation is None:
+        raise ValueError("Current installation has no official source")
+    rollback_steps(data_dir, rollback)
+    _snapshot_path(data_dir).unlink(missing_ok=True)
+    _save(data_dir, Pending(rollback, previous, target, installation=installation))
 
 
 def _read(data_dir: Path) -> Pending | None:
-    path = Path(data_dir) / MARKER
+    legacy = data_dir / MARKER
+    if legacy.is_file() or legacy.is_symlink():
+        log.warning("Устаревший маркер отката %s пропущен", legacy)
+        with suppress(OSError):
+            legacy.unlink()
     try:
-        data = json.loads(path.read_text("utf-8"))
-        pending = Pending(
-            updater.Rollback(str(data["kind"]), str(data["ref"])),
-            str(data["previous"]),
-            str(data["target"]),
-            int(data["attempts"]),
-        )
+        path = _marker(data_dir)
+        if path.is_symlink() or path.resolve() != path:
+            raise ValueError("Redirected marker")
+        with path.open("rb") as file:
+            payload = file.read(_STATE_LIMIT + 1)
+        if len(payload) > _STATE_LIMIT:
+            raise ValueError("Oversized marker")
+        data = json.loads(payload)
+        record = data["record"]
+        if not service_state.verify(data_dir, _PURPOSE, _payload(record), data["signature"]):
+            raise ValueError("Invalid marker signature")
+        pending = Pending(**{**record, "rollback": updater.Rollback(**record["rollback"])})
+        if (
+            not _valid(pending.rollback)
+            or not all(isinstance(value, str) for value in (pending.previous, pending.target, pending.installation))
+            or type(pending.attempts) is not int
+            or not 0 <= pending.attempts <= MAX_ATTEMPTS + 1
+            or pending.installation != _identity(pending.rollback.kind)
+        ):
+            raise ValueError("Invalid rollback state")
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, KeyError, TypeError):
-        log.warning("Повреждён %s, проверка обновления пропущена", path)
-        path.unlink(missing_ok=True)
-        return None
-    if not _valid(pending.rollback):
-        log.warning("В %s неверная цель отката, проверка обновления пропущена", path)
-        path.unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        log.warning("Маркер отката пропущен: %s", error)
+        with suppress(OSError):
+            _marker(data_dir).unlink(missing_ok=True)
         return None
     return pending
 
@@ -96,20 +171,63 @@ def begin(data_dir: Path) -> Pending | None:
     pending = _read(data_dir)
     if pending is None:
         return None
-    pending.attempts += 1
-    data = {
-        "kind": pending.rollback.kind,
-        "ref": pending.rollback.ref,
-        "previous": pending.previous,
-        "target": pending.target,
-        "attempts": pending.attempts,
-    }
-    _write(Path(data_dir) / MARKER, data)
+    pending.attempts = min(pending.attempts + 1, MAX_ATTEMPTS + 1)
+    try:
+        _save(data_dir, pending)
+    except OSError as error:
+        log.warning("Не удалось обновить маркер отката: %s", error)
+        return None
     return pending
 
 
 def is_pending(data_dir: Path) -> bool:
-    return (Path(data_dir) / MARKER).exists()
+    with suppress(OSError):
+        return _marker(data_dir).is_file()
+    return False
+
+
+def _snapshot_path(data_dir: Path) -> Path:
+    path = service_state.directory(data_dir) / _DB_SNAPSHOT
+    if path.is_symlink() or path.resolve() != path:
+        raise OSError("Redirected update database snapshot")
+    return path
+
+
+def _snapshot_purpose(pending: Pending) -> bytes:
+    return b"update-database-v1\0" + _payload({**asdict(pending), "attempts": 0})
+
+
+def snapshot_database(data_dir: Path, db: Database) -> None:
+    """Capture the pre-trial state once, before the first migration."""
+    if not is_pending(data_dir):
+        return
+    pending = _read(data_dir)
+    if pending is None:
+        return
+    path = _snapshot_path(data_dir)
+    if path.exists():
+        _read_snapshot(data_dir, pending)
+        return
+    data = json.dumps(db.dump(), ensure_ascii=True).encode("ascii")
+    if len(data) > _DB_LIMIT:
+        raise UnhealthyError("База данных превысила размер снимка перед обновлением")
+    service_state.atomic_write(path, service_state.seal(data_dir, _snapshot_purpose(pending), data))
+
+
+def _read_snapshot(data_dir: Path, pending: Pending) -> bytes:
+    with _snapshot_path(data_dir).open("rb") as file:
+        limit = _DB_LIMIT + service_state.SEALED_OVERHEAD
+        payload = file.read(limit + 1)
+    if len(payload) > limit:
+        raise UnhealthyError("Снимок базы данных превышает допустимый размер")
+    return service_state.unseal(data_dir, _snapshot_purpose(pending), payload)
+
+
+def defer(data_dir: Path, pending: Pending) -> None:
+    """A transient Telegram outage does not consume a release trial."""
+    if _read(data_dir) == pending and pending.attempts:
+        pending.attempts -= 1
+        _save(data_dir, pending)
 
 
 def confirm(data_dir: Path, *, healthy: bool) -> None:
@@ -117,49 +235,90 @@ def confirm(data_dir: Path, *, healthy: bool) -> None:
     if not is_pending(data_dir):
         return
     if not healthy:
-        raise UnhealthyError("Встроенный модуль System не загрузился: без него бот не сможет обновиться снова")
-    (Path(data_dir) / MARKER).unlink(missing_ok=True)
+        raise UnhealthyError("Ядро не прошло проверку готовности команд")
+    pending = _read(data_dir)
+    if pending is None:
+        return
+    _marker(data_dir).unlink(missing_ok=True)
+    _snapshot_path(data_dir).unlink(missing_ok=True)
+    _discard_wheel(data_dir, pending.rollback)
     log.info("Новая версия запустилась, обновление сохранено")
 
 
-def rollback_steps(rollback: updater.Rollback) -> list[tuple[str, ...]]:
+def rollback_steps(data_dir: Path, rollback: updater.Rollback) -> list[tuple[str, ...]]:
+    if not _valid(rollback):
+        raise ValueError("Invalid rollback target")
+    dependencies = [update_dependencies.step(data_dir, rollback.dependencies)] if rollback.dependencies else []
     if rollback.kind == "git":
         repo = str(updater.REPO_DIR)
-        back = ("reset", "--keep", rollback.ref) if _SHA_RE.match(rollback.ref) else ("switch", rollback.ref)
-        pip = (sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-e", repo)
-        return [("git", "-C", repo, *back), pip]
-    return updater._pip_steps(rollback.ref)
+        if _git_output("rev-parse", "--verify", f"{rollback.ref}^{{commit}}") != rollback.ref:
+            raise ValueError("The previous commit is absent from the local repository")
+        if rollback.branch:
+            if _git_output("rev-parse", "--verify", f"refs/heads/{rollback.branch}") != rollback.ref:
+                raise ValueError("The previous branch no longer points to the recorded commit")
+            return [("git", "-C", repo, "switch", "--no-guess", rollback.branch), *dependencies]
+        return [("git", "-C", repo, "reset", "--keep", rollback.ref), *dependencies]
+    return [updater.wheel_install_step(updater.rollback_wheel(data_dir, rollback)), *dependencies]
+
+
+def _discard_wheel(data_dir: Path, target: updater.Rollback) -> None:
+    if target.dependencies:
+        with suppress(OSError, ValueError):
+            update_dependencies.discard(data_dir, target.dependencies)
+    if target.kind == "pip":
+        with suppress(OSError, ValueError):
+            path = updater.rollback_wheel(data_dir, target)
+            path.unlink()
+            path.parent.rmdir()
 
 
 def _run(step: tuple[str, ...]) -> tuple[int, str]:
     try:
-        result = subprocess.run(
-            step,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            timeout=STEP_TIMEOUT,
-            check=False,
+        return asyncio.run(
+            processes.run(
+                step,
+                timeout=STEP_TIMEOUT,
+                limit=1024 * 1024,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
         )
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except OSError as e:
         return 1, str(e)
-    return result.returncode, result.stdout.decode(errors="replace").strip()
 
 
 def rollback(data_dir: Path, pending: Pending, reason: str) -> bool:
     """Returns the previous version and leaves a notice for the next start. True if it went back."""
+    if _read(data_dir) != pending:
+        log.error("Откат пропущен: маркер отсутствует или больше не действителен")
+        return False
     log.error("Новая версия (%s) не запустилась: %s. Откатываю на %s", pending.target, reason, pending.previous)
     code, output = 0, ""
-    for step in rollback_steps(pending.rollback):
-        code, output = _run(step)
-        if code != 0:
-            break
+    try:
+        snapshot = None
+        if _snapshot_path(data_dir).exists():
+            snapshot = json.loads(_read_snapshot(data_dir, pending))
+        for step in rollback_steps(data_dir, pending.rollback):
+            code, output = _run(step)
+            if code != 0:
+                break
+        if code == 0 and pending.rollback.kind == "pip":
+            updater.restore_pip_origin(pending.rollback.ref)
+        if code == 0 and snapshot is not None:
+            db = Database(data_dir / "uroboros.db")
+            try:
+                db.replace_all(snapshot)
+            finally:
+                db.close()
+    except (OSError, ValueError, sqlite3.Error, InvalidTag, UnhealthyError) as error:
+        code, output = 1, str(error)
     ok = code == 0
     if ok:
         log.info("Откат на %s выполнен", pending.previous)
+        _discard_wheel(data_dir, pending.rollback)
+        _snapshot_path(data_dir).unlink(missing_ok=True)
     else:
         log.critical("Откат не удался, верните версию вручную:\n%s", output[-2000:])
-    (Path(data_dir) / MARKER).unlink(missing_ok=True)
+    _marker(data_dir).unlink(missing_ok=True)
     notice = {
         "previous": pending.previous,
         "target": pending.target,
@@ -168,18 +327,19 @@ def rollback(data_dir: Path, pending: Pending, reason: str) -> bool:
         "output": "" if ok else output[-2000:],
         "time": int(time.time()),
     }
-    _write(Path(data_dir) / NOTICE, notice)
+    _write(service_state.directory(data_dir) / NOTICE, notice)
     return ok
 
 
 def take_notice(data_dir: Path) -> dict | None:
     """The last rollback report, once: the file is removed after reading."""
-    path = Path(data_dir) / NOTICE
     try:
-        data = json.loads(path.read_text("utf-8"))
-    except FileNotFoundError:
-        return None
+        path = service_state.directory(data_dir) / NOTICE
+        if path.is_symlink():
+            return None
+        with path.open("rb") as file:
+            data = json.loads(file.read(_STATE_LIMIT))
+        path.unlink(missing_ok=True)
     except (OSError, ValueError):
-        data = None
-    path.unlink(missing_ok=True)
+        return None
     return data if isinstance(data, dict) else None

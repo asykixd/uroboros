@@ -1,8 +1,5 @@
 name: Hikka compatibility
 
-# The script executes third-party modules: run it only on a disposable GitHub runner, never locally.
-# Two jobs on purpose: `compat` runs untrusted code with a read-only token that isn't even kept in .git/config;
-# `publish` never runs that code, it only takes the two Markdown tables and opens a pull request.
 on:
   workflow_dispatch:
     inputs:
@@ -18,51 +15,86 @@ permissions:
   contents: read
 
 jobs:
-  compat:
+  prepare:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
-      - run: pip install -e .
       - env:
           LIMIT: ${{ inputs.limit }}
-        run: python scripts/hikka_compat.py ${LIMIT:+--limit "$LIMIT"}
-      - uses: actions/upload-artifact@v4
+        run: python scripts/hikka_compat.py prepare "$RUNNER_TEMP/inputs" ${LIMIT:+--limit "$LIMIT"}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: hikka-compat
-          path: |
-            docs/hikka-compat.md
-            docs/hikka-compat.ru.md
+          name: hikka-inputs
+          path: ${{ runner.temp }}/inputs
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hikka-manifest
+          path: ${{ runner.temp }}/inputs/inputs.json
+          if-no-files-found: error
+
+  compat:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: hikka-inputs
+          path: ${{ runner.temp }}/inputs
+      - run: docker build --target compat --tag uroboros-compat:local .
+      - run: python scripts/hikka_compat.py run "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/report.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hikka-verdicts
+          path: ${{ runner.temp }}/report.json
           if-no-files-found: error
 
   publish:
-    if: inputs.publish
     needs: compat
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: hikka-manifest
+          path: ${{ runner.temp }}/manifest
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: hikka-verdicts
+          path: ${{ runner.temp }}/verdicts
+      - run: python scripts/hikka_compat.py render "$RUNNER_TEMP/manifest/inputs.json" "$RUNNER_TEMP/verdicts/report.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hikka-compat
-          path: compat
+          path: |
+            docs/hikka-compat.md
+            docs/hikka-compat.ru.md
+          if-no-files-found: error
       - name: Open a pull request
+        if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ github.ref_name }}
           BRANCH: hikka-compat/${{ github.run_id }}
         run: |
-          # Only the two expected files are taken from the artifact, whatever else it contains.
-          cp compat/hikka-compat.md docs/hikka-compat.md
-          cp compat/hikka-compat.ru.md docs/hikka-compat.ru.md
           if git diff --quiet -- docs/hikka-compat.md docs/hikka-compat.ru.md; then
             echo "Tables unchanged, nothing to publish"
             exit 0

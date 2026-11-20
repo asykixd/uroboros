@@ -2,6 +2,7 @@ import asyncio
 import sys
 from types import SimpleNamespace
 
+import pytest
 from conftest import FakeMessage
 
 from uroboros.database import MAIN_OWNER
@@ -9,6 +10,8 @@ from uroboros.dispatcher import Dispatcher
 
 
 class Message(FakeMessage):
+    chat_id = 42
+
     async def get_reply_message(self):
         return None
 
@@ -17,6 +20,13 @@ def run(loader, text):
     message = Message(text)
     asyncio.run(loader.get_command(text.split()[0][1:]).func(message))
     return message.edits[-1]
+
+
+@pytest.fixture
+def enabled_eval(builtin_loader, monkeypatch):
+    monkeypatch.setenv("UROBOROS_ENABLE_EVAL", "1")
+    builtin_loader.security.me_id = Message.chat_id
+    return builtin_loader
 
 
 def test_prefix_and_aliases(builtin_loader):
@@ -33,8 +43,8 @@ def test_prefix_and_aliases(builtin_loader):
     assert run(loader, ".aliases").startswith("🏷 <b>Алиасов нет</b>")
 
 
-def test_dispatcher_resolves_user_alias_and_reports_errors(builtin_loader):
-    loader = builtin_loader
+def test_dispatcher_resolves_user_alias_and_reports_errors(enabled_eval):
+    loader = enabled_eval
     loader.db.set(MAIN_OWNER, "aliases", {"h": "help"})
     dispatcher = Dispatcher(None, loader.db, loader)
     message = Message(".h")
@@ -52,16 +62,16 @@ def test_dispatcher_resolves_user_alias_and_reports_errors(builtin_loader):
     assert message.edits == []  # чужая команда без прав — молча игнорируется
 
 
-def test_eval(builtin_loader):
-    text = run(builtin_loader, ".e print('hi'); 40 + 2")
+def test_eval(enabled_eval):
+    text = run(enabled_eval, ".e print('hi'); 40 + 2")
     assert "hi" in text
-    assert "<pre>42</pre>" in run(builtin_loader, ".e 40 + 2")
-    assert "await работает" in run(builtin_loader, ".e await asyncio.sleep(0, 'await работает')")
-    assert "Ошибка" in run(builtin_loader, ".e undefined_name")
+    assert "<pre>42</pre>" in run(enabled_eval, ".e 40 + 2")
+    assert "await работает" in run(enabled_eval, ".e await asyncio.sleep(0, 'await работает')")
+    assert "Ошибка" in run(enabled_eval, ".e undefined_name")
 
 
-def test_terminal(builtin_loader):
-    text = run(builtin_loader, f'.t "{sys.executable}" -c "print(123)"')
+def test_terminal(enabled_eval):
+    text = run(enabled_eval, f'.t "{sys.executable}" -c "print(123)"')
     assert "123" in text and "<code>0</code>" in text
 
 
@@ -94,7 +104,7 @@ def test_inlinebot_command(builtin_loader):
     assert "нет токена" in run(loader, ".inlinebot")
     assert "выключен" in run(loader, ".inlinebot off")
     assert "@my_bot" in run(loader, ".inlinebot on")
-    run(loader, ".inlinebot 123:abc")
+    assert "UROBOROS_BOT_TOKEN" in run(loader, ".inlinebot 123:abc")
     run(loader, ".inlinebot new")
     assert "❌" in run(loader, ".inlinebot something")
-    assert loader.inline.calls == ["off", "on", "123:abc", "new"]
+    assert loader.inline.calls == ["off", "on", "new"]

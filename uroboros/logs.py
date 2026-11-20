@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -10,19 +11,49 @@ from pathlib import Path
 FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 MAX_BYTES = 5 * 1024 * 1024
 BACKUP_COUNT = 2
+TAIL_BYTES = 256 * 1024
 
 _RECORD_RE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ \[([A-Z]+)\]")
+_BOT_TOKEN_RE = re.compile(r"(?<!\w)\d{5,}:[A-Za-z0-9_-]{16,}")
+_URL_SECRET_RE = re.compile(r"([?&](?:token|access_token|api_hash|key|password)=)[^&#\s\"'<>]+", re.IGNORECASE)
+_PROTECTED: tuple[str, ...] = ()
+
+
+def protect(secret: str) -> None:
+    global _PROTECTED
+    if len(secret) >= 4 and secret not in _PROTECTED:
+        _PROTECTED = (*_PROTECTED[-63:], secret)
+
+
+def redact(text: str) -> str:
+    for secret in (*_PROTECTED, os.environ.get("UROBOROS_BOT_TOKEN"), os.environ.get("UROBOROS_API_HASH")):
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "[redacted]")
+    return _URL_SECRET_RE.sub(r"\1[redacted]", _BOT_TOKEN_RE.sub("[redacted]", text))
+
+
+class _Formatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return redact(super().format(record))
+
+
+class _LogHandler(RotatingFileHandler):
+    pass
 
 
 def setup(log_path: Path) -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format=FORMAT,
-        handlers=[
-            logging.StreamHandler(),
-            RotatingFileHandler(log_path, maxBytes=MAX_BYTES, backupCount=BACKUP_COUNT, encoding="utf-8"),
-        ],
-    )
+    root = logging.getLogger()
+    for handler in root.handlers[:]:
+        if isinstance(handler, _LogHandler):
+            root.removeHandler(handler)
+            handler.close()
+    if not root.handlers:
+        console = logging.StreamHandler()
+        console.setFormatter(_Formatter(FORMAT))
+        logging.basicConfig(level=logging.INFO, handlers=[console])
+    handler = _LogHandler(log_path, maxBytes=MAX_BYTES, backupCount=BACKUP_COUNT, encoding="utf-8")
+    handler.setFormatter(_Formatter(FORMAT))
+    root.addHandler(handler)
     logging.getLogger("telethon").setLevel(logging.WARNING)
 
 
@@ -38,10 +69,10 @@ def parse_level(name: str) -> int | None:
 def log_files() -> list[Path]:
     """Файлы логов от старых к новым (с учётом ротации)."""
     for handler in logging.getLogger().handlers:
-        if isinstance(handler, logging.FileHandler):
+        if isinstance(handler, _LogHandler):
             path = Path(handler.baseFilename)
-            backups = [path.with_name(f"{path.name}.{i}") for i in range(BACKUP_COUNT, 0, -1)]
-            return [p for p in (*backups, path) if p.exists()]
+            backups = [path.with_name(f"{path.name}.{i}") for i in range(handler.backupCount, 0, -1)]
+            return [p for p in (*backups, path) if p.is_file()]
     return []
 
 
@@ -62,5 +93,32 @@ def filter_records(text: str, min_level: int) -> list[str]:
 def read(min_level: int = logging.NOTSET) -> list[str]:
     lines: list[str] = []
     for path in log_files():
-        lines += filter_records(path.read_text("utf-8", errors="replace"), min_level)
+        try:
+            lines += filter_records(redact(path.read_text("utf-8", errors="replace")), min_level)
+        except FileNotFoundError:  # rotation between listing and opening
+            continue
+    return lines
+
+
+def tail(limit: int) -> list[str] | None:
+    """Read the dashboard's latest lines within a shared byte budget across rotations."""
+    paths = log_files()
+    if not paths:
+        return None
+    remaining = TAIL_BYTES
+    lines: list[str] = []
+    for path in reversed(paths):
+        try:
+            with path.open("rb") as file:
+                start = max(0, file.seek(0, 2) - remaining)
+                file.seek(start)
+                raw = file.read(remaining)
+        except OSError:
+            continue
+        remaining -= len(raw)
+        if start:
+            _, _, raw = raw.partition(b"\n")
+        lines = (filter_records(redact(raw.decode("utf-8", errors="replace")), logging.NOTSET) + lines)[-limit:]
+        if not remaining or len(lines) >= limit:
+            break
     return lines

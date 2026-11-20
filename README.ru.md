@@ -43,13 +43,14 @@
 Linux, VPS, Termux и macOS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/asykixd/uroboros/master/install.sh | sh
+git clone https://github.com/asykixd/uroboros "$HOME/uroboros"
+sh "$HOME/uroboros/install.sh"
 ```
 
 Или через pip: `pip install uroboros-userbot`. Docker, служба systemd, автозапуск в Termux и Windows — в
 [документации по установке](docs/install.ru.md).
 
-При первом запуске Uroboros пишет в консоль ссылку на веб-панель входа: откройте её в браузере, введите
+При первом запуске откройте в браузере одноразовую ссылку из `data/.service/login-url.txt` и введите
 `api_id` и `api_hash` с [my.telegram.org/apps](https://my.telegram.org/apps), номер, код и пароль 2FA — или
 отсканируйте QR-код. После входа панель выключается, а Uroboros сам создаёт inline-бота для кнопок через
 @BotFather. Вход в консоли — `--cli`.

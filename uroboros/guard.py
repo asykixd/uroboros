@@ -33,6 +33,7 @@ from .database import LOADER_OWNER
 from .errors import LoadError
 from .ratelimit import current_module, module_context
 from .security import SECURITY_OWNER
+from .service_state import DIRECTORY as SERVICE_DIRECTORY
 
 if TYPE_CHECKING:
     from .loader import Loader
@@ -58,6 +59,7 @@ BLOCKED_REQUESTS = {
 SECRET_FILES = ("uroboros.session", "config.json", "uroboros.db")  # с суффиксами -journal, -wal, -shm
 FILE_EVENTS = {
     "open": 1,  # сколько первых аргументов — пути
+    "os.mkdir": 1,
     "os.remove": 1,
     "os.rmdir": 1,
     "os.rename": 2,
@@ -84,7 +86,7 @@ ENFORCED_PERMISSIONS = {
 }
 EVENT_PERMISSIONS = {
     **dict.fromkeys(("socket.connect", "socket.sendto", "socket.sendmsg", "socket.bind"), "network"),
-    **dict.fromkeys((*FILE_EVENTS, "os.mkdir", "os.listdir", "os.scandir"), "files"),
+    **dict.fromkeys((*FILE_EVENTS, "os.listdir", "os.scandir"), "files"),
     **dict.fromkeys((*PROCESS_EVENTS, "os.fork", "os.forkpty"), "processes"),
 }
 READ_EVENTS = {"os.listdir", "os.scandir"}
@@ -92,7 +94,8 @@ READ_EVENTS = {"os.listdir", "os.scandir"}
 # talking to Telegram, imports). Libraries in between act for their caller. Frames of these packages act for the
 # module that called them, so they never count as the core.
 OWN_CODE = ("uroboros.ext.", "uroboros.hikka.modules.")
-PASS_THROUGH = ("uroboros.lib.", "uroboros.hikka.modules.lib_", "uroboros.utils", "uroboros.hikka.utils")
+LIBRARY_PACKAGES = ("uroboros.lib.", "uroboros.hikka.modules.lib_")
+PASS_THROUGH = ("uroboros.utils", "uroboros.hikka.utils")
 CORE_CODE = {
     "network": ("uroboros.", "telethon.", "aiogram."),
     "files": ("uroboros.", "aiogram.", "importlib", "zipimport", "linecache", "logging", "mimetypes"),
@@ -125,7 +128,7 @@ class Guard:
     def __init__(self, loader: Loader, data_dir: Path):
         self.loader = loader
         self.data_dir = Path(os.path.realpath(data_dir))
-        self.secrets = tuple(str(self.data_dir / name) for name in SECRET_FILES)
+        self.secrets = tuple(os.path.normcase(str(self.data_dir / name)) for name in (*SECRET_FILES, SERVICE_DIRECTORY))
         # функция(имя модуля, что пытался сделать): уведомить пользователя
         self.on_block: Callable[[str, str], object] | None = None
         self.python_roots = _python_roots()
@@ -134,19 +137,38 @@ class Guard:
     # --- доверенные модули ---
 
     def trusted(self) -> set[str]:
-        return set(self.loader.db.get(LOADER_OWNER, "trusted", []))
+        return set(self.trust_hashes())
 
-    def set_trusted(self, stem: str, trusted: bool) -> None:
-        stems = self.trusted()
-        (stems.add if trusted else stems.discard)(stem)
-        self.loader.db.set(LOADER_OWNER, "trusted", sorted(stems))
+    def trust_hashes(self) -> dict[str, str]:
+        stored = self.loader.db.get(LOADER_OWNER, "trusted", {})
+        if isinstance(stored, list):  # old installations already recorded the approved source hash separately
+            hashes = self.loader.db.get(LOADER_OWNER, "hashes", {})
+            return {stem: hashes[stem] for stem in stored if isinstance(stem, str) and stem in hashes}
+        return stored if isinstance(stored, dict) else {}
+
+    def set_trusted(self, stem: str, trusted: bool, digest: str | None = None) -> None:
+        if trusted:
+            from .worker_runtime import WorkerModule
+
+            if any(
+                isinstance(module, WorkerModule) and module._stem == stem for module in self.loader.modules.values()
+            ):
+                raise LoadError("Команда trust действует только в режиме совместимости")
+        approvals = self.trust_hashes()
+        if trusted:
+            digest = digest or next((r.digest for r in self.loader._registrations.values() if r.stem == stem), None)
+            if not digest:
+                raise LoadError("Нет проверенного хеша модуля")
+            approvals[stem] = digest
+        else:
+            approvals.pop(stem, None)
+        self.loader.db.set(LOADER_OWNER, "trusted", approvals)
 
     def restricted(self, module: Any) -> bool:
-        return (
-            module is not None
-            and not getattr(module, "is_builtin", True)
-            and getattr(module, "_stem", None) not in self.trusted()
-        )
+        registration = self.loader.registration(module)
+        if registration is not None:
+            return not registration.builtin and self.trust_hashes().get(registration.stem) != registration.digest
+        return module is not None and not getattr(module, "is_builtin", True)
 
     def block(self, module_name: str, action: str, reason: str = "это угрожает аккаунту") -> ModuleBlocked:
         log.warning("Модулю %s заблокировано: %s", module_name, action)
@@ -220,10 +242,12 @@ class Guard:
         if isinstance(path, int):
             return False  # дескриптор уже открытого файла
         try:
-            real = os.path.realpath(os.fsdecode(path))
+            name = os.fsdecode(path)
+            absolute = os.path.normcase(os.path.abspath(name))
+            real = os.path.normcase(os.path.realpath(name))
         except (TypeError, ValueError):
             return False
-        return real.startswith(self.secrets)
+        return absolute.startswith(self.secrets) or real.startswith(self.secrets)
 
     def audit(self, event: str, args: tuple) -> None:
         permission = EVENT_PERMISSIONS.get(event)
@@ -234,8 +258,10 @@ class Guard:
             return
         count = FILE_EVENTS.get(event)
         if event in PROCESS_EVENTS:
-            text = " ".join(map(str, _flatten(args)))
-            if str(self.data_dir) in text or any(name in text for name in SECRET_FILES):
+            text = os.path.normcase(" ".join(map(str, _flatten(args))))
+            if os.path.normcase(str(self.data_dir)) in text or any(
+                name in text for name in (*SECRET_FILES, SERVICE_DIRECTORY)
+            ):
                 raise self.block(module.name, "передавать файлы сессии и настроек в команды системы")
         elif count is not None and any(self.is_secret(path) for path in args[:count] if path is not None):
             raise self.block(module.name, "трогать файлы сессии, config.json и базу данных")
@@ -289,13 +315,16 @@ def _caused_by_module(permission: str) -> bool:
     """Walks the stack from the event outwards to the first frame that owns the action."""
     core = CORE_CODE[permission]
     frame: FrameType | None = sys._getframe(1)
+    library = False
     while frame is not None:
         name = frame.f_globals.get("__name__") or ""
-        if name != __name__ and not name.startswith(PASS_THROUGH):
+        if name.startswith(LIBRARY_PACKAGES):
+            library = True
+        elif name != __name__ and not name.startswith(PASS_THROUGH):
             if name.startswith(OWN_CODE):
                 return True
             if name.startswith(core):
-                return False
+                return library
         frame = frame.f_back
     return permission in UNATTRIBUTED_BLOCKED
 

@@ -152,28 +152,43 @@ def test_failed_qr_refresh_backs_off(tmp_path, monkeypatch):
     assert 1 <= len(attempts) <= 4
 
 
-def test_http_requires_token(tmp_path):
+def test_http_requires_token(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "ACTION_INTERVAL", 60)
+
     async def scenario():
         flow, _ = make_flow(tmp_path, config(tmp_path))
         token = "tok"
         async with TestClient(TestServer(web.make_app(flow, token))) as http:
+            headers = {"Origin": str(http.make_url("/")).rstrip("/")}
             assert (await http.get("/")).status == 403
             assert (await http.get("/?token=bad")).status == 403
-            denied = await http.post("/", data={"token": "bad", "action": "phone", "phone": "+79000000000"})
+            assert (await http.get(f"/?token={token}")).status == 403
+            denied = await http.post("/", data={"csrf": "bad", "action": "phone", "phone": "+79000000000"})
             assert denied.status == 403 and flow.state == "phone"
-            form = aiohttp.FormData({"action": "phone", "phone": "+79000000000"})
-            form.add_field("token", token.encode(), filename="token.txt")  # a file field, not a string
-            assert (await http.post("/", data=form)).status == 403 and flow.state == "phone"
+            assert (await http.post("/session", data={"key": token})).status == 403
+            exchange = await http.post("/session", headers=headers, data={"key": token}, allow_redirects=False)
+            assert exchange.status == 303 and exchange.headers["Location"] == "/"
+            assert "HttpOnly" in exchange.headers["Set-Cookie"] and "SameSite=Strict" in exchange.headers["Set-Cookie"]
+            assert (await http.post("/session", headers=headers, data={"key": token})).status == 403
+            page = await (await http.get("/")).text()
+            assert 'name="phone"' in page and f'value="{token}"' not in page
+            csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
+            form = aiohttp.FormData({"csrf": csrf, "action": "phone"})
+            form.add_field("phone", b"+79000000000", filename="phone.txt")
+            assert (await http.post("/", headers=headers, data=form)).status == 400 and flow.state == "phone"
 
-            page = await (await http.get(f"/?token={token}")).text()
-            assert 'name="phone"' in page and f'value="{token}"' in page
-
-            response = await http.post("/", data={"token": token, "action": "phone", "phone": "+79000000000"})
-            assert response.status == 200 and str(response.url).endswith(f"/?token={token}")
+            send_code = {"csrf": csrf, "action": "phone", "phone": "+79000000000"}
+            responses = await asyncio.gather(
+                http.post("/", headers=headers, data=send_code), http.post("/", headers=headers, data=send_code)
+            )
+            assert sorted(response.status for response in responses) == [200, 429]
+            response = next(response for response in responses if response.status == 200)
+            assert response.status == 200 and response.url.query_string == ""
             assert 'name="code"' in await response.text()
 
-            response = await http.post("/", data={"token": token, "action": "code", "code": "12345"})
+            response = await http.post("/", headers=headers, data={"csrf": csrf, "action": "code", "code": "12345"})
             assert "Готово" in await response.text() and flow.done.is_set()
+            assert (await http.get("/")).status == 403
 
     asyncio.run(scenario())
 
@@ -220,10 +235,13 @@ def test_link_format(tmp_path, monkeypatch):
         task = asyncio.create_task(web.first_login(config(tmp_path), tmp_path, telegram, port=0))
         while not printed:
             await asyncio.sleep(0.01)
+        path = tmp_path / ".service" / "login-url.txt"
+        assert re.fullmatch(r"http://127\.0\.0\.1:\d+/#[\w-]{20,}\s+", path.read_text("ascii"))
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert not path.exists()
 
     asyncio.run(scenario())
-    text = printed[0]
-    assert re.search(r"http://127\.0\.0\.1:0/\?token=[\w-]{20,}", text) and "ssh -L" in text
+    assert "login-url.txt" in printed[0] and "ssh -L" in printed[1]
+    assert all("/#" not in line for line in printed)

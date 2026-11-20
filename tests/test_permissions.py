@@ -13,6 +13,7 @@ MODULE = """{header}
 import os
 import socket
 import subprocess
+import sys
 
 from uroboros import Module, command
 
@@ -34,7 +35,7 @@ class Demo(Module):
 
     @command("run")
     async def run(self, m):
-        return subprocess.run(["true"]).returncode
+        return subprocess.run([sys.executable, "-c", "pass"]).returncode
 
     @command("lazy")
     async def lazy(self, m):

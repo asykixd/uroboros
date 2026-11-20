@@ -11,7 +11,7 @@ Back up and restore the database and modules
 | Command | Description | Access |
 |---|---|---|
 | 💾 `.backup [auto [hours \| off] [keep]]` | back up the DB and modules to Saved Messages; auto — on a schedule | owners |
-| ♻️ `.restore [-f] (reply to a backup)` | restore the DB and modules and restart; -f — foreign backup or dangerous code | owners |
+| ♻️ `.restore [-f] (reply to a backup)` | preview the changes; -f — apply and restart | owners |
 
 ## Config
 
@@ -37,8 +37,8 @@ Run Python code and shell commands
 
 | Command | Description | Access |
 |---|---|---|
-| 🐍 `.e <code>` (`.eval`) | run Python code (client, message, reply, db, loader are available) | owners |
-| 💻 `.t <command>` (`.terminal`) | run a shell command | owners |
+| 🐍 `.e <code>` (`.eval`) | run Python in Saved Messages with UROBOROS_ENABLE_EVAL=1 | owners |
+| 💻 `.t <command>` (`.terminal`) | run a shell command in Saved Messages with UROBOROS_ENABLE_EVAL=1 | owners |
 
 ## Help
 
@@ -54,7 +54,7 @@ Inline bot: buttons and forms
 
 | Command | Description | Access |
 |---|---|---|
-| 🤖 `.inlinebot [token \| new \| on \| off]` | inline bot state, your own token, a new bot, turn on or off | owners |
+| 🤖 `.inlinebot [new \| on \| off]` | status, create, enable or disable. Use UROBOROS_BOT_TOKEN for your own bot | owners |
 
 ## Loader
 

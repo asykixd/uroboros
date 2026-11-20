@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import importlib
 import itertools
 import logging
-import re
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
-from . import __version__, download, github, hikka, scan, utils
+from . import artifacts, download, github, hikka, scan, utils, worker_runtime
+from .client import UroborosClient
 from .database import LOADER_OWNER, Database, ModuleDB
 from .decorators import (
     CALLBACK_ATTR,
@@ -28,11 +27,32 @@ from .decorators import (
     WatcherInfo,
 )
 from .errors import LoadError
+from .extension_source import (
+    check_core_version,
+    check_packages,
+    check_requires,
+    lib_file_name,
+    make_stem,
+    parse_meta,
+    parse_permissions,
+    parse_requires_modules,
+    same_module_url,
+    source_hash,
+)
+from .extension_source import (
+    missing_packages as missing_packages,
+)
+from .extension_source import (
+    parse_requires as parse_requires,
+)
+from .extension_source import (
+    version_tuple as version_tuple,
+)
 from .guard import Guard
 from .hikka import aliases as hikka_aliases
 from .inline import Inline
-from .loops import LOOP_ATTR, Loop
-from .ratelimit import RateLimiter, module_context
+from .loops import LOOP_ATTR, STOP_TIMEOUT, Loop
+from .ratelimit import RateLimiter, current_module, module_context
 from .security import Security
 from .stats import Stats
 from .types import Library, Module, ModuleConfig, Strings
@@ -46,10 +66,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 BUILTIN_DIR = Path(__file__).parent / "modules"
-REQUIRES_RE = re.compile(r"^\s*#\s*requires:\s*(.+)$", re.MULTILINE)
-META_RE = re.compile(r"^\s*#\s*meta\s+(\w+)\s*:\s*(.+?)\s*$", re.MULTILINE)
-REQUIRES_CORE_RE = re.compile(r"^\s*#\s*requires_uroboros\s*:\s*(?:>=)?\s*(\S+)\s*$", re.MULTILINE)
-REQUIRES_MODULE_RE = re.compile(r"^\s*#\s*requires_module\s*:\s*(.+)$", re.MULTILINE)
 
 Handler = Callable[[Any], Awaitable[Any]]
 
@@ -96,78 +112,6 @@ class CallbackHandler:
         return self.info.prefix is None or data.startswith(self.info.prefix)
 
 
-def parse_requires(source: str) -> list[str]:
-    return [pkg for match in REQUIRES_RE.findall(source) for pkg in match.split()]
-
-
-# Имя пакета, необязательные extras и ограничения версии: requests, pillow>=10, httpx[http2]==0.27.*
-REQUIREMENT_RE = re.compile(
-    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
-    r"(?:\[[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*\])?"
-    r"(?:(?:==|!=|>=|<=|~=|>|<)[A-Za-z0-9.*+!_-]+(?:,(?:==|!=|>=|<=|~=|>|<)[A-Za-z0-9.*+!_-]+)*)?$"
-)
-
-
-def check_requires(source: str) -> None:
-    """В ``# requires:`` — только имена пакетов с версиями: без ссылок, путей и опций pip."""
-    bad = [pkg for pkg in parse_requires(source) if not REQUIREMENT_RE.match(pkg)]
-    if bad:
-        raise LoadError(
-            f"В # requires: допустимы только имена пакетов с версиями (например pillow>=10), а не: {', '.join(bad)}"
-        )
-
-
-def parse_permissions(source: str) -> set[str] | None:
-    """Known permissions from ``# meta permissions``; None if the module has no such header."""
-    parsed = scan.parse_permissions(source)
-    return None if parsed is None else parsed[0] & set(scan.PERMISSIONS)
-
-
-def parse_meta(source: str) -> dict[str, str]:
-    """``# meta developer: @me`` → ``{"developer": "@me"}``."""
-    return {key.lower(): value for key, value in META_RE.findall(source)}
-
-
-def version_tuple(version: str) -> tuple[int, ...]:
-    """``"0.2"`` → ``(0, 2, 0)``, ``"0.1.1b2"`` → ``(0, 1, 1)``: суффиксы бет не учитываются."""
-    match = re.match(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", version.strip())
-    if not match:
-        raise ValueError(version)
-    return tuple(int(part or 0) for part in match.groups())
-
-
-def check_core_version(source: str) -> None:
-    match = REQUIRES_CORE_RE.search(source)
-    if not match:
-        return
-    try:
-        required = version_tuple(match[1])
-    except ValueError:
-        raise LoadError(f"Непонятная версия в requires_uroboros: {match[1]}") from None
-    if version_tuple(__version__) < required:
-        raise LoadError(f"Модулю нужен Uroboros {match[1]} или новее, установлен {__version__}. Обновитесь: .update")
-
-
-def parse_requires_modules(source: str) -> list[str]:
-    """``# requires_module: owner/repo/name`` (or a URL) → download URLs of the modules this one needs."""
-    urls = []
-    for spec in (spec for match in REQUIRES_MODULE_RE.findall(source) for spec in match.split()):
-        url = github.to_raw_url(spec) or (spec if spec.startswith("https://") else None)
-        if url is None:
-            raise LoadError(f"В # requires_module: нужна ссылка или owner/repo/модуль, а не: {spec}")
-        if url not in urls:
-            urls.append(url)
-    return urls
-
-
-def same_module_url(a: str, b: str) -> bool:
-    """Same file, ignoring the GitHub branch or commit: ``.../o/r/HEAD/m.py`` is ``.../o/r/<sha>/m.py``."""
-    if a == b:
-        return True
-    raw_a, raw_b = github.split_raw(a), github.split_raw(b)
-    return raw_a is not None and raw_b is not None and (raw_a[0].lower(), raw_a[2]) == (raw_b[0].lower(), raw_b[2])
-
-
 class MissingModulesError(LoadError):
     """The module needs other modules that aren't installed: install them first (``.dlm`` does it itself)."""
 
@@ -190,46 +134,22 @@ class PendingModule:
 class LoadedLib:
     obj: Any  # экземпляр Library или Python-модуль
     modname: str
-    users: set[str]  # stem'ы модулей, которые её подключили
+    users: dict[int, Module]
+    digest: str
+    pin: str | None
+    owner: Module
 
 
-def lib_file_name(url: str) -> str:
-    """Имя файла кеша: читаемое начало и хеш ссылки, чтобы не было коллизий."""
-    base = make_stem(url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".py"))[:40]
-    return f"{base}_{hashlib.sha256(url.encode()).hexdigest()[:10]}.py"
-
-
-def source_hash(source: str) -> str:
-    return hashlib.sha256(source.encode("utf-8")).hexdigest()
+@dataclass
+class Registration:
+    stem: str
+    digest: str
+    builtin: bool
+    active: bool = True
 
 
 def _reason(error: BaseException) -> str:
     return str(error) if isinstance(error, LoadError) else repr(error)
-
-
-def make_stem(name: str) -> str:
-    return re.sub(r"[^a-z0-9_]", "_", name.lower()) or "module"
-
-
-async def pip_install(packages: list[str]) -> None:
-    log.info("Устанавливаю зависимости: %s", " ".join(packages))
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "--disable-pip-version-check",
-        "-q",
-        *packages,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-    )
-    output, _ = await proc.communicate()
-    if proc.returncode != 0:
-        raise LoadError(
-            f"Не удалось установить зависимости ({' '.join(packages)}):\n" + output.decode(errors="replace")[-1000:]
-        )
-    importlib.invalidate_caches()
 
 
 class Loader:
@@ -237,6 +157,9 @@ class Loader:
         self.client = client
         self.db = db
         self.modules_dir = modules_dir
+        self.extension_mode = "compatibility"
+        self.worker_image = worker_runtime.BASE_IMAGE
+        self._mutation = asyncio.Lock()
         self.dispatcher: Dispatcher | None = None
         self.inline: InlineManager | None = None
         self.security = Security(db)
@@ -250,8 +173,11 @@ class Loader:
         self.watchers: list[Watcher] = []
         self.inline_handlers: dict[str, InlineHandler] = {}  # имя → обработчик @бот <имя>
         self.callback_handlers: list[CallbackHandler] = []
-        self.libs: dict[str, LoadedLib] = {}  # url → библиотека
+        self.libs: dict[str, dict[tuple[bool, frozenset[str] | None], LoadedLib]] = {}
+        self._staged_libs: dict[str, tuple[str, str | None]] = {}
         self._sources: dict[str, tuple[str, str, str | None]] = {}  # stem → (исходник, origin, filename)
+        self._registrations: dict[int, Registration] = {}
+        self._handler_tasks: dict[int, dict[asyncio.Task, int]] = {}
         # For .doctor: why load_all skipped a file, and files edited outside Uroboros since install.
         self.failures: dict[str, str] = {}
         self.tampered: set[str] = set()
@@ -268,6 +194,32 @@ class Loader:
 
     def module_commands(self, module: Module) -> list[Command]:
         return [cmd for cmd in self.commands.values() if cmd.module is module]
+
+    def registration(self, module: Any) -> Registration | None:
+        return self._registrations.get(id(module))
+
+    @contextmanager
+    def handler_context(self, module: Module | None) -> Iterator[bool]:
+        if module is None:
+            with module_context(None):
+                yield True
+            return
+        registration = self.registration(module)
+        if registration is None or not registration.active:
+            yield False
+            return
+        task = asyncio.current_task()
+        tasks = self._handler_tasks.setdefault(id(module), {})
+        if task is not None:
+            tasks[task] = tasks.get(task, 0) + 1
+        try:
+            with module_context(module):
+                yield True
+        finally:
+            if task is not None:
+                tasks[task] -= 1
+                if not tasks[task]:
+                    del tasks[task]
 
     # --- язык интерфейса ---
 
@@ -299,6 +251,7 @@ class Loader:
     # --- загрузка ---
 
     async def load_all(self) -> None:
+        artifacts.recover(self.modules_dir, self.db)
         for path in sorted(BUILTIN_DIR.glob("*.py")):
             if path.name.startswith("_"):
                 continue
@@ -308,43 +261,36 @@ class Loader:
                 log.exception("Не удалось загрузить встроенный модуль %s", path.stem)
                 self.failures[path.stem] = _reason(e)
 
+        self.db.set(LOADER_OWNER, "trusted", self.guard.trust_hashes())
         hashes = self.db.get(LOADER_OWNER, "hashes", {})
         for stem, origin in self.installed().items():
-            path = self.modules_dir / f"{stem}.py"
-            if not path.exists():
-                log.warning("Файл модуля %s пропал, пропускаю", path)
-                self.failures[stem] = "файл модуля пропал"
-                continue
             try:
-                source = path.read_text("utf-8")
+                path = artifacts.source_path(self.modules_dir, stem)
+                if not path.exists():
+                    log.warning("Файл модуля %s пропал, пропускаю", path)
+                    self.failures[stem] = "файл модуля пропал"
+                    continue
+                if not isinstance(origin, str) or origin == "builtin" or (BUILTIN_DIR / path.name).exists():
+                    raise LoadError("Недопустимая запись о стороннем модуле")
+                source = path.read_bytes().decode("utf-8")
                 if not self._check_hash(stem, source, hashes):
                     continue
                 await self.load_source(source, origin=origin, stem=stem, filename=str(path))
             except Exception as e:
                 log.exception("Не удалось загрузить модуль %s", stem)
                 self.failures[stem] = _reason(e)
-        self.db.set(LOADER_OWNER, "hashes", hashes)
-
         log.info("Загружено модулей: %d, команд: %d", len(self.modules), len(self.commands))
 
     def _check_hash(self, stem: str, source: str, hashes: dict[str, str]) -> bool:
-        """Файл модуля изменили в обход Uroboros: с опасным кодом не грузим, иначе запоминаем новый хеш."""
+        """Every loaded file must match the hash written by an approved install."""
         digest = source_hash(source)
-        if hashes.get(stem, digest) != digest:
-            self.tampered.add(stem)
-            report = scan.scan(source)
-            if report.dangerous:
-                self.failures[stem] = f"файл изменён не через Uroboros, опасный код: {scan.summary(report.dangerous)}"
-                log.error(
-                    "Файл модуля %s изменён не через Uroboros и содержит опасный код (%s), не загружаю. "
-                    "Переустановите модуль: .dlm",
-                    stem,
-                    scan.summary(report.dangerous),
-                )
-                return False
-            log.warning("Файл модуля %s изменён не через Uroboros", stem)
-        hashes[stem] = digest
-        return True
+        if hashes.get(stem) == digest:
+            return True
+        self.tampered.add(stem)
+        reason = "нет одобренного SHA-256" if stem not in hashes else "файл изменён не через Uroboros"
+        self.failures[stem] = f"{reason}. Переустановите модуль"
+        log.warning("Модуль %s: %s. Переустановите модуль", stem, reason)
+        return False
 
     async def load_source(
         self,
@@ -354,6 +300,8 @@ class Loader:
         stem: str | None = None,
         filename: str | None = None,
     ) -> list[Module]:
+        if self.guard.restricted(current_module.get()):
+            raise LoadError("Загружать модули может только ядро или доверенный модуль")
         instances, _ = await self._load(source, origin=origin, stem=stem, filename=filename)
         return instances
 
@@ -364,33 +312,91 @@ class Loader:
         ``origin`` — откуда брать обновления, ``pin`` — ссылка на ту же версию в конкретном коммите (GitHub).
         Модули из ``# requires_module:`` должны быть уже установлены, иначе ``MissingModulesError``.
         """
-        report = scan.scan(source)
-        if report.dangerous and not force:
-            raise scan.UnsafeModuleError(report)
-        missing = self.missing_modules(source)
-        if missing:
-            raise MissingModulesError(missing)
+        return await self.install_many([(source, origin, pin)], force=force)
+
+    async def install_many(self, candidates: list[tuple[str, str, str | None]], *, force: bool = False) -> list[Module]:
+        """Activate dependency-ordered sources and publish the batch as one change."""
+        if self.guard.restricted(current_module.get()):
+            raise LoadError("Для установки модуля требуется разрешение владельца")
+        for source, origin, _ in candidates:
+            if origin == "builtin":
+                raise LoadError("Установка расширения с системным источником запрещена")
+            report = scan.scan(source)
+            if report.dangerous and not force:
+                raise scan.UnsafeModuleError(report)
+        if not candidates:
+            return []
+        async with self._mutation:
+            return await self._install_many(candidates)
+
+    async def _install_many(self, candidates: list[tuple[str, str, str | None]]) -> list[Module]:
+        previous = self._sources.copy()
+        failures = self.failures.copy()
         installed = self.installed()
-        instances, replaced = await self._load(source, origin=origin, trusted=bool(report.dangerous))
-        stem = instances[0]._stem
+        pending: list[tuple[str, str, str, str | None, set[str]]] = []
+        changes: dict[tuple[str, str], bytes | None] = {}
+        active: dict[str, list[Module]] = {}
 
-        if stem not in installed:
-            for inst in instances:
-                try:
-                    with module_context(inst):
-                        await inst.on_dlmod()
-                except Exception as e:
-                    log.exception("Ошибка в on_dlmod модуля %s", inst.name)
-                    await self.unload_stem(stem)
-                    detail = str(e) if isinstance(e, LoadError) else repr(e)
-                    raise LoadError(f"Ошибка при первой настройке модуля {inst.name}: {detail}") from e
+        def record() -> None:
+            for entry in pending:
+                self._record_install(*entry)
+            for group in active.values():
+                for inst in group:
+                    inst.db.persist()
+                    if isinstance(inst, worker_runtime.WorkerModule):
+                        inst.persist()
 
+        try:
+            for source, origin, pin in candidates:
+                available = [value for _, _, url, pinned, _ in pending for value in (url, pinned) if value]
+                missing = self.missing_modules(source)
+                missing = [url for url in missing if not any(same_module_url(url, other) for other in available)]
+                if missing:
+                    raise MissingModulesError(missing)
+                instances, replaced = await self._load(source, origin=origin, stage=True)
+                stem = instances[0]._stem
+                pending.append((stem, source, origin, pin, replaced))
+                for old in replaced - {stem}:
+                    changes["module", old] = None
+                    active.pop(old, None)
+                changes["module", stem] = source.encode("utf-8")
+                first = stem not in installed and stem not in active
+                active[stem] = instances
+                if first:
+                    await self._first_install(instances)
+            artifacts.publish(self.modules_dir, self.db, changes, record)
+        except BaseException:
+            for stem in reversed(active):
+                await self.unload_stem(stem)
+            await self._reload_previous(
+                {stem: entry for stem, entry in previous.items() if ("module", stem) in changes}
+            )
+            for _, stem in changes:
+                if stem in failures:
+                    self.failures[stem] = failures[stem]
+            raise
+        self.tampered.difference_update(stem for _, stem in changes)
+        instances = [inst for group in active.values() for inst in group]
+        for inst in instances:
+            inst.db.publish()
+            if isinstance(inst, worker_runtime.WorkerModule):
+                inst.publish()
+        return instances
+
+    async def _first_install(self, instances: list[Module]) -> None:
+        for inst in instances:
+            try:
+                with module_context(inst):
+                    await inst.on_dlmod()
+            except (Exception, SystemExit) as error:
+                log.exception("Ошибка в on_dlmod модуля %s", inst.name)
+                detail = str(error) if isinstance(error, LoadError) else repr(error)
+                raise LoadError(f"Ошибка при первой настройке модуля {inst.name}: {detail}") from error
+
+    def _record_install(self, stem: str, source: str, origin: str, pin: str | None, replaced: set[str]) -> None:
+        installed = self.installed()
         for old_stem in replaced - {stem}:
             installed.pop(old_stem, None)
-            (self.modules_dir / f"{old_stem}.py").unlink(missing_ok=True)
-
-        self.modules_dir.mkdir(parents=True, exist_ok=True)
-        (self.modules_dir / f"{stem}.py").write_bytes(source.encode("utf-8"))
         installed[stem] = origin
         self.db.set(LOADER_OWNER, "installed", installed)
         hashes = self.db.get(LOADER_OWNER, "hashes", {})
@@ -398,7 +404,6 @@ class Loader:
             hashes.pop(old_stem, None)
         hashes[stem] = source_hash(source)
         self.db.set(LOADER_OWNER, "hashes", hashes)
-        self.tampered.discard(stem)
         pins = self.db.get(LOADER_OWNER, "pins", {})
         for old_stem in replaced | {stem}:
             pins.pop(old_stem, None)
@@ -407,9 +412,8 @@ class Loader:
         self.db.set(LOADER_OWNER, "pins", pins)
         for old_stem in replaced - {stem}:
             self.guard.set_trusted(old_stem, False)
-        # Опасный код пользователь видел и подтвердил — защита во время работы этот модуль не ограничивает.
-        self.guard.set_trusted(stem, bool(report.dangerous))
-        return instances
+        if self.guard.trust_hashes().get(stem) != hashes[stem]:
+            self.guard.set_trusted(stem, False)
 
     def missing_modules(self, source: str) -> list[str]:
         """URLs from ``# requires_module:`` that no installed module was downloaded from."""
@@ -420,6 +424,9 @@ class Loader:
         """Сторонние модули с GitHub: stem → ссылка на установленную версию в конкретном коммите."""
         return self.db.get(LOADER_OWNER, "pins", {})
 
+    def isolated(self, source: str) -> bool:
+        return self.extension_mode == "isolated" or parse_meta(source).get("runtime") == "isolated"
+
     async def _load(
         self,
         source: str,
@@ -427,10 +434,32 @@ class Loader:
         origin: str,
         stem: str | None = None,
         filename: str | None = None,
-        trusted: bool = False,
+        stage: bool = False,
     ) -> tuple[list[Module], set[str]]:
-        """``trusted`` — опасный код модуля подтвердили, его загрузку защита не ограничивает."""
         builtin = origin == "builtin"
+        check_core_version(source)
+        meta = parse_meta(source)
+        permissions = parse_permissions(source)
+        if not builtin and self.isolated(source):
+            check_requires(source)
+            if hikka.is_hikka(source) or parse_requires_modules(source):
+                raise LoadError("Для Hikka и зависимостей requires_module нужен режим --extensions compatibility")
+            capability = meta.get("broker", "")
+            if capability not in ("", "reply"):
+                raise LoadError("Допустимая возможность изолированного модуля: # meta broker: reply")
+            worker = await worker_runtime.load(source, self.worker_image, can_reply=capability == "reply")
+            try:
+                result = await self._activate([worker], source, origin, stem, filename, meta, permissions, stage=stage)
+                if not stage:
+                    worker.persist()
+                    worker.publish()
+                return result
+            except BaseException:
+                if self.registration(worker) is not None:
+                    await self.unload_stem(worker._stem)
+                await worker.worker.close()
+                raise
+
         package = None
         if builtin:
             modname = f"uroboros.modules.{stem}"
@@ -441,21 +470,20 @@ class Loader:
         else:
             modname = f"uroboros.ext.{stem or 'module'}_{next(self._counter)}"
 
-        check_core_version(source)
-        check_requires(source)
-        meta = parse_meta(source)
-        permissions = parse_permissions(source)
+        if not builtin:
+            check_packages(source)
         try:
             code = compile(source, filename or f"<{origin}>", "exec")
         except SyntaxError as e:
             raise LoadError(f"Синтаксическая ошибка: {e}") from e
 
-        trusted = builtin or trusted or (stem is not None and stem in self.guard.trusted())
+        digest = source_hash(source)
+        trusted = builtin or (stem is not None and self.guard.trust_hashes().get(stem) == digest)
         # Код модуля на верхнем уровне и в __init__ ограничен так же, как его команды.
         with module_context(
             None if trusted else PendingModule(stem or modname.rsplit(".", 1)[-1], stem, _permissions=permissions)
         ):
-            pymod = await self._exec(code, modname, source, package)
+            pymod = self._exec(code, modname, package)
             if package is not None:
                 meta = {**hikka.module_meta(pymod), **meta}
             classes = [
@@ -473,6 +501,26 @@ class Loader:
                 if isinstance(e, LoadError):
                     raise
                 raise LoadError(f"Ошибка при создании модуля: {e!r}") from e
+        try:
+            return await self._activate(instances, source, origin, stem, filename, meta, permissions, stage=stage)
+        except BaseException:
+            sys.modules.pop(modname, None)
+            raise
+
+    async def _activate(
+        self,
+        instances: list[Module],
+        source: str,
+        origin: str,
+        stem: str | None,
+        filename: str | None,
+        meta: dict[str, str],
+        permissions: set[str] | None,
+        *,
+        stage: bool,
+    ) -> tuple[list[Module], set[str]]:
+        builtin = origin == "builtin"
+        digest = source_hash(source)
         stem = stem or self._free_stem(make_stem(instances[0].name), instances)
 
         # Какие уже загруженные файлы заменяются этим.
@@ -482,7 +530,6 @@ class Loader:
             if old is None:
                 continue
             if old.is_builtin and not builtin:
-                sys.modules.pop(modname, None)
                 raise LoadError(f"Нельзя заменить встроенный модуль {old.name}")
             replaced.add(old._stem)
 
@@ -497,7 +544,6 @@ class Loader:
             for info, _ in self._collect(inst, COMMAND_ATTR):
                 for name in (info.name, *info.aliases):
                     if name in taken:
-                        sys.modules.pop(modname, None)
                         raise LoadError(f"Команда {name} уже занята модулем {taken[name]}")
                     taken[name] = inst.name
 
@@ -509,7 +555,6 @@ class Loader:
         for inst in instances:
             for info, _ in self._collect(inst, INLINE_ATTR):
                 if info.name in taken_inline:
-                    sys.modules.pop(modname, None)
                     raise LoadError(f"Inline-команда {info.name} уже занята модулем {taken_inline[info.name]}")
                 taken_inline[info.name] = inst.name
 
@@ -527,11 +572,12 @@ class Loader:
                 inst.strings = Strings(self._localized(inst))  # type: ignore[misc]  # per-instance wrapper
                 inst.client = self.client
                 inst.loader = self
-                inst.db = ModuleDB(self.db, inst.name)
+                inst.db = ModuleDB(self.db, inst.name, staged=stage)
                 inst.inline = Inline(self, inst)
                 if isinstance(inst.config, ModuleConfig):
                     inst.config._bind(inst.db)
                 inst._bind(self)
+                self._registrations[id(inst)] = Registration(stem, digest, builtin)
                 self._register(inst)
 
             for inst in instances:
@@ -542,11 +588,10 @@ class Loader:
                     log.exception("Ошибка в on_load модуля %s", inst.name)
                     detail = str(e) if isinstance(e, LoadError) else repr(e)
                     raise LoadError(f"Ошибка при запуске модуля {inst.name}: {detail}") from e
-        except Exception as e:
+        except BaseException as e:
             await self.unload_stem(stem)
-            sys.modules.pop(modname, None)
             await self._reload_previous(previous)
-            if isinstance(e, LoadError):
+            if isinstance(e, LoadError) or not isinstance(e, Exception):
                 raise
             raise LoadError(f"Не удалось подключить модуль: {e!r}") from e
         self._sources[stem] = (source, origin, filename)
@@ -579,38 +624,26 @@ class Loader:
             stem, number = f"{base}_{number}", number + 1
         return stem
 
-    async def _exec(self, code, modname: str, source: str, package: str | None = None) -> ModuleType:
+    def _exec(self, code, modname: str, package: str | None = None) -> ModuleType:
         if package is not None:
             hikka_aliases.install()
-        installed_requirements = False
-        while True:
-            pymod = ModuleType(modname)
-            pymod.__file__ = code.co_filename
-            if package is not None:
-                pymod.__package__ = package  # чтобы работал from .. import loader
-            sys.modules[modname] = pymod
-            try:
-                exec(code, pymod.__dict__)
-                return pymod
-            except ImportError as e:
-                sys.modules.pop(modname, None)
-                requirements = parse_requires(source)
-                if installed_requirements or not requirements:
-                    raise LoadError(f"Не хватает зависимости: {e}") from e
-                await pip_install(requirements)
-                installed_requirements = True
-            except SystemExit as e:
-                # Иначе модуль останавливает весь бот (в Python 3.10–3.11 — даже из задачи asyncio).
-                sys.modules.pop(modname, None)
-                raise LoadError(f"Модуль завершил программу при загрузке (SystemExit: {e})") from e
-            except Exception as e:
-                sys.modules.pop(modname, None)
-                if isinstance(e, LoadError):
-                    raise
-                raise LoadError(f"Ошибка в коде модуля: {e!r}") from e
-            except BaseException:
-                sys.modules.pop(modname, None)
+        pymod = ModuleType(modname)
+        pymod.__file__ = code.co_filename
+        if package is not None:
+            pymod.__package__ = package  # чтобы работал from .. import loader
+        sys.modules[modname] = pymod
+        try:
+            exec(code, pymod.__dict__)
+        except BaseException as error:
+            sys.modules.pop(modname, None)
+            if isinstance(error, ImportError):
+                raise LoadError(f"Не хватает зависимости: {error}") from error
+            if isinstance(error, SystemExit):
+                raise LoadError(f"Модуль завершил программу при загрузке (SystemExit: {error})") from error
+            if isinstance(error, LoadError) or not isinstance(error, Exception):
                 raise
+            raise LoadError(f"Ошибка в коде модуля: {error!r}") from error
+        return pymod
 
     @staticmethod
     def _collect(inst: Module, attr: str) -> list[tuple[Any, Callable[..., Awaitable[Any]]]]:
@@ -648,25 +681,38 @@ class Loader:
 
     async def import_lib(self, url: str, user: Module, *, reload: bool = False) -> Any:
         url = github.to_raw_url(url) or url
-        entry = self.libs.get(url)
-        if entry is not None and not reload:
-            entry.users.add(user._stem)
-            return entry.obj
+        caller = current_module.get()
+        if caller is not None and caller is not user and self.guard.restricted(caller):
+            raise LoadError("Библиотеку можно подключить только от имени вызывающего модуля")
+        restricted = self.guard.restricted(user)
+        permissions = user._permissions
+        policy = restricted, frozenset(permissions) if restricted and permissions is not None else None
+        staged = self._staged_libs.get(url)
+        source, pin = staged or await self._lib_source(url, refresh=reload)
+        digest = source_hash(source)
 
-        source = await self._lib_source(url, refresh=reload)
-        # Проверяется при каждой загрузке: библиотеку могут обновить или подменить в кеше уже после установки модуля.
         report = scan.scan(source)
-        if report.dangerous and self.guard.restricted(user):
+        if report.dangerous and restricted:
             raise LoadError(
                 f"В библиотеке {url} опасный код: {scan.summary(report.dangerous)}. "
                 f"Если доверяете модулю {user.name}: .security trust {user.name}"
             )
-        obj, modname = await self._load_lib(source, url)
-        users = {user._stem}
+        entry = self.libs.get(url, {}).get(policy)
+        if entry is not None and not reload and entry.digest == digest and entry.pin == pin:
+            entry.users[id(user)] = user
+            return entry.obj
+
+        with module_context(user):
+            obj, modname = await self._load_lib(source, url)
+        if staged is None and (
+            self.db.get(LOADER_OWNER, "lib_hashes", {}).get(url) != digest or not self.lib_path(url).is_file()
+        ):
+            self._store_lib(url, source, pin)
+        users = {id(user): user}
         if entry is not None:
             users |= entry.users
-            await self._unload_lib(url)
-        self.libs[url] = LoadedLib(obj, modname, users)
+            await self._unload_lib(url, policy)
+        self.libs.setdefault(url, {})[policy] = LoadedLib(obj, modname, users, digest, pin, user)
         return obj
 
     def lib_cache(self) -> dict[str, str]:
@@ -678,55 +724,97 @@ class Loader:
         return self.db.get(LOADER_OWNER, "lib_pins", {})
 
     def lib_path(self, url: str) -> Path:
-        return self.libs_dir / self.lib_cache().get(url, lib_file_name(url))
+        name = self.lib_cache().get(url, lib_file_name(url))
+        if name != lib_file_name(url):
+            raise LoadError(f"Недопустимое имя кеша библиотеки {url}")
+        artifacts.source_directory(self.modules_dir)
+        return artifacts.source_path(self.libs_dir, name.removesuffix(".py"))
 
-    async def _lib_source(self, url: str, *, refresh: bool) -> str:
+    async def _lib_source(self, url: str, *, refresh: bool) -> tuple[str, str | None]:
         path = self.lib_path(url)
+        expected = self.db.get(LOADER_OWNER, "lib_hashes", {}).get(url)
+        pin = self.lib_pins().get(url)
         if path.exists() and not refresh:
-            return path.read_bytes().decode("utf-8")
+            source = path.read_bytes().decode("utf-8")
+            if expected is not None and source_hash(source) != expected:
+                raise LoadError(f"Хеш кеша библиотеки {url} изменился. Проверьте её через .uplm")
+            return source, pin
+        if pin is not None and not refresh:
+            source = await download.download_source(pin)
+            if expected is not None and source_hash(source) != expected:
+                raise LoadError(f"Контрольная сумма библиотеки {url} изменилась")
+            return source, pin
         # Downloaded by commit, like modules: the cached file then matches a known version.
         pinned = await github.pin(url)
-        source = await download.download_source(pinned[0] if pinned else url)
-        self._store_lib(url, source, pinned[0] if pinned else None)
-        return source
+        resolved = pinned[0] if pinned else None
+        source = await download.download_source(resolved or url)
+        if expected is not None and (source_hash(source) != expected or resolved != pin):
+            raise LoadError(f"Версия библиотеки {url} изменилась. Подтвердите обновление через .uplm")
+        return source, resolved
 
-    def _store_lib(self, url: str, source: str, pin: str | None) -> None:
+    def _store_lib(self, url: str, source: str, pin: str | None, staged: tuple[Module, ...] = ()) -> None:
         path = self.lib_path(url)
-        self.libs_dir.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(source.encode("utf-8"))
         cache = self.lib_cache()
         cache[url] = path.name
         pins = self.lib_pins()
         pins.pop(url, None)
         if pin:
             pins[url] = pin
-        with module_context(None):  # служебная запись ядра, хотя библиотеку подключает модуль
+        hashes = self.db.get(LOADER_OWNER, "lib_hashes", {})
+        hashes[url] = source_hash(source)
+
+        def record() -> None:
             self.db.set(LOADER_OWNER, "libs", cache)
             self.db.set(LOADER_OWNER, "lib_pins", pins)
+            self.db.set(LOADER_OWNER, "lib_hashes", hashes)
+            for inst in staged:
+                inst.db.persist()
+
+        with module_context(None):  # служебная запись ядра, хотя библиотеку подключает модуль
+            artifacts.publish(self.modules_dir, self.db, {("library", path.stem): source.encode("utf-8")}, record)
 
     def lib_users(self, url: str) -> set[str]:
         """Stems of loaded modules that use the library."""
-        entry = self.libs.get(url)
-        return set(entry.users) if entry else set()
+        return {user._stem for entry in self.libs.get(url, {}).values() for user in entry.users.values()}
 
     async def update_lib(self, url: str, source: str, pin: str | None = None) -> dict[str, str]:
         """Replaces the cached library and reloads the modules that use it.
 
         Returns the modules that failed to load with the new version: stem → error.
         """
-        self._store_lib(url, source, pin)
+        if self.guard.restricted(current_module.get()):
+            raise LoadError("Обновление библиотек требует разрешения владельца")
+        check_packages(source)
+        async with self._mutation:
+            return await self._update_lib(url, source, pin)
+
+    async def _update_lib(self, url: str, source: str, pin: str | None) -> dict[str, str]:
         stems = sorted(self.lib_users(url))
         previous = {stem: self._sources[stem] for stem in stems if stem in self._sources}
-        for stem in stems:
-            await self.unload_stem(stem)
-        errors = {}
-        for stem, (old_source, origin, filename) in previous.items():
-            try:
-                await self._load(old_source, origin=origin, stem=stem, filename=filename)
-            except Exception as e:
-                log.exception("Не удалось перезагрузить модуль %s с новой версией библиотеки", stem)
-                errors[stem] = str(e) if isinstance(e, LoadError) else repr(e)
-        return errors
+        committed = False
+        staged = []
+        self._staged_libs[url] = (source, pin)
+        try:
+            for stem in stems:
+                await self.unload_stem(stem)
+            for stem, (old_source, origin, filename) in previous.items():
+                try:
+                    instances, _ = await self._load(old_source, origin=origin, stem=stem, filename=filename, stage=True)
+                    staged.extend(instances)
+                except Exception as e:
+                    log.exception("Не удалось перезагрузить модуль %s с новой версией библиотеки", stem)
+                    return {stem: str(e) if isinstance(e, LoadError) else repr(e)}
+            self._store_lib(url, source, pin, tuple(staged))
+            committed = True
+            for inst in staged:
+                inst.db.publish()
+            return {}
+        finally:
+            self._staged_libs.pop(url, None)
+            if not committed:
+                for stem in stems:
+                    await self.unload_stem(stem)
+                await self._reload_previous(previous)
 
     async def _load_lib(self, source: str, url: str) -> tuple[Any, str]:
         package = None
@@ -738,12 +826,12 @@ class Loader:
         else:
             modname = f"uroboros.lib.{base}_{next(self._counter)}"
         check_core_version(source)
-        check_requires(source)
+        check_packages(source)
         try:
             code = compile(source, f"<{url}>", "exec")
         except SyntaxError as e:
             raise LoadError(f"Синтаксическая ошибка в библиотеке {url}: {e}") from e
-        pymod = await self._exec(code, modname, source, package)
+        pymod = self._exec(code, modname, package)
 
         classes = [
             obj
@@ -770,21 +858,31 @@ class Loader:
         log.info("Загружена библиотека %s (%s)", lib.name, url)
         return lib, modname
 
-    async def _unload_lib(self, url: str) -> None:
-        entry = self.libs.pop(url)
+    async def _unload_lib(self, url: str, policy: tuple[bool, frozenset[str] | None]) -> None:
+        entries = self.libs[url]
+        entry = entries.pop(policy)
+        if not entries:
+            del self.libs[url]
         if isinstance(entry.obj, Library):
             try:
-                await entry.obj.on_unload()
+                with module_context(entry.owner):
+                    await entry.obj.on_unload()
             except Exception:
                 log.exception("Ошибка в on_unload библиотеки %s", entry.obj.name)
         sys.modules.pop(entry.modname, None)
 
     async def _release_libs(self, stem: str) -> None:
         """Модуль выгружен: библиотеки, которые больше никому не нужны, выгружаются тоже."""
-        for url, entry in list(self.libs.items()):
-            entry.users.discard(stem)
-            if not entry.users:
-                await self._unload_lib(url)
+        for url, entries in list(self.libs.items()):
+            for policy, entry in list(entries.items()):
+                removed = [user for user in entry.users.values() if user._stem == stem]
+                for user in removed:
+                    del entry.users[id(user)]
+                if removed and not entry.users:
+                    entry.owner = removed[-1]
+                    await self._unload_lib(url, policy)
+                elif removed and entry.owner in removed:
+                    entry.owner = next(iter(entry.users.values()))
 
     # --- выгрузка ---
 
@@ -792,16 +890,29 @@ class Loader:
         """Выгружает все модули, загруженные из одного файла."""
         removed = [m for m in self.modules.values() if m._stem == stem]
         self._sources.pop(stem, None)
+        tasks: set[asyncio.Task] = set()
         for inst in removed:
-            for task in inst._loops:
-                await task.wait_stopped()
+            self._registrations[id(inst)].active = False
+            self._remove_event_handlers(inst)
+            tasks.update(self._handler_tasks.get(id(inst), ()))
+        if self.inline is not None:
+            self.inline.release(stem)
+        current = asyncio.current_task()
+        if current is not None:
+            tasks.discard(current)
+        tasks = {task for task in tasks if not task.done() and task.get_loop() is asyncio.get_running_loop()}
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=STOP_TIMEOUT)
+        for inst in removed:
+            for job in inst._loops:
+                await job.wait_stopped()
             try:
                 with module_context(inst):
                     await inst.on_unload()
             except Exception:
                 log.exception("Ошибка в on_unload модуля %s", inst.name)
-            self._remove_event_handlers(inst)
-
             for name, cmd in list(self.commands.items()):
                 if cmd.module is inst:
                     del self.commands[name]
@@ -811,10 +922,12 @@ class Loader:
             self.inline_handlers = {n: h for n, h in self.inline_handlers.items() if h.module is not inst}
             self.callback_handlers = [h for h in self.callback_handlers if h.module is not inst]
             self.modules.pop(inst.name.lower(), None)
-            sys.modules.pop(type(inst).__module__, None)
-        if self.inline is not None:
-            self.inline.release(stem)
+            if not isinstance(inst, worker_runtime.WorkerModule):
+                sys.modules.pop(type(inst).__module__, None)
         await self._release_libs(stem)
+        for inst in removed:
+            self._registrations.pop(id(inst), None)
+            self._handler_tasks.pop(id(inst), None)
         return removed
 
     def _remove_event_handlers(self, inst: Module) -> None:
@@ -825,6 +938,8 @@ class Loader:
         """
         if self.client is None:
             return
+        if isinstance(self.client, UroborosClient):
+            self.client._remove_module_handlers(inst)
         modname = type(inst).__module__
         for callback, _ in self.client.list_event_handlers():
             func = getattr(callback, "__func__", callback)
@@ -833,6 +948,12 @@ class Loader:
 
     async def uninstall(self, name: str) -> list[Module]:
         """Удаляет сторонний модуль (и всё, что лежит в том же файле)."""
+        if self.guard.restricted(current_module.get()):
+            raise LoadError("Удаление модулей требует разрешения владельца")
+        async with self._mutation:
+            return await self._uninstall(name)
+
+    async def _uninstall(self, name: str) -> list[Module]:
         inst = self.get_module(name)
         if inst is None:
             raise LoadError(f"Модуль {name} не найден")
@@ -840,7 +961,18 @@ class Loader:
             raise LoadError(f"{inst.name} — встроенный модуль, его нельзя удалить")
 
         stem = inst._stem
+        previous = {stem: self._sources[stem]} if stem in self._sources else {}
         removed = await self.unload_stem(stem)
+        try:
+            artifacts.publish(self.modules_dir, self.db, {("module", stem): None}, lambda: self._record_uninstall(stem))
+        except BaseException:
+            await self._reload_previous(previous)
+            raise
+        self.failures.pop(stem, None)
+        self.tampered.discard(stem)
+        return removed
+
+    def _record_uninstall(self, stem: str) -> None:
         installed = self.installed()
         installed.pop(stem, None)
         self.db.set(LOADER_OWNER, "installed", installed)
@@ -851,10 +983,6 @@ class Loader:
         pins.pop(stem, None)
         self.db.set(LOADER_OWNER, "pins", pins)
         self.guard.set_trusted(stem, False)
-        self.failures.pop(stem, None)
-        self.tampered.discard(stem)
-        (self.modules_dir / f"{stem}.py").unlink(missing_ok=True)
-        return removed
 
     async def unload_all(self) -> None:
         """Выгружает всё в порядке, обратном загрузке: сначала сторонние, потом встроенные."""
@@ -863,5 +991,6 @@ class Loader:
             await self.unload_stem(stem)
 
     async def reload_all(self) -> None:
-        await self.unload_all()
-        await self.load_all()
+        async with self._mutation:
+            await self.unload_all()
+            await self.load_all()

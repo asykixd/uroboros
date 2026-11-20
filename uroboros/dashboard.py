@@ -1,14 +1,14 @@
 """Read-only web dashboard after login: modules, inline bot state, recent logs.
 
 Off by default (``--dashboard`` or ``UROBOROS_DASHBOARD=1``), listens on ``127.0.0.1`` unless told otherwise, and
-every request must carry the random token from the link printed to the console. It only reads loader state and the
+the private entry link opens a browser session. It only reads loader state and the
 log file: nothing here touches the session, ``config.json`` or the database, and every value is HTML-escaped.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hmac
+import contextlib
 import html
 import logging
 import secrets
@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 from aiohttp import web as aioweb
 
-from . import __version__, logs, utils
+from . import __version__, logs, utils, web_access
 from .web import LOGO, STYLE
 
 if TYPE_CHECKING:
@@ -28,11 +28,9 @@ log = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8081
 LOG_LINES = 200
+SESSION_LIFETIME = 3600
 HEADERS = {
-    "Cache-Control": "no-store",
-    "X-Frame-Options": "DENY",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
+    **web_access.HEADERS,
     # No scripts at all; the page is static HTML with inline styles.
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none'",
 }
@@ -49,14 +47,10 @@ pre { background: var(--field); border: 1px solid var(--border); border-radius: 
 .bad { color: var(--error); }
 .tag { font-size: 12px; color: var(--muted); }
 """
-DENIED = (
-    '<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Uroboros</title></head>'
-    "<body><p>Нет доступа: откройте ссылку из консоли целиком.</p></body></html>"
-)
 
 
 def _e(value: object) -> str:
-    return html.escape(str(value), quote=True)
+    return html.escape(logs.redact(str(value)), quote=True)
 
 
 def _modules(loader: Loader) -> str:
@@ -107,10 +101,10 @@ def _inline(loader: Loader) -> str:
 
 
 async def _logs() -> str:
-    if not logs.log_files():
+    lines = await asyncio.to_thread(logs.tail, LOG_LINES)
+    if lines is None:
         return "<p>Логи в файл не пишутся.</p>"
-    lines = await asyncio.to_thread(logs.read)
-    return f"<pre>{_e(chr(10).join(lines[-LOG_LINES:]))}</pre>"
+    return f"<pre>{_e(chr(10).join(lines))}</pre>"
 
 
 async def render(loader: Loader) -> str:
@@ -133,34 +127,59 @@ async def render(loader: Loader) -> str:
     )
 
 
-def make_app(loader: Loader, token: str) -> aioweb.Application:
+def make_app(loader: Loader, token: str, *, access: web_access.PanelAccess | None = None) -> aioweb.Application:
+    session = access or web_access.PanelAccess(token, name="dashboard", session_age=SESSION_LIFETIME, origin=None)
+
     async def show(request: aioweb.Request) -> aioweb.Response:
-        given = request.query.get("token")
-        if given is None or not hmac.compare_digest(given, token):
-            return aioweb.Response(text=DENIED, status=403, content_type="text/html", headers=HEADERS)
+        if not session.authenticated(request):
+            return session.denied()
         return aioweb.Response(text=await render(loader), content_type="text/html", headers=HEADERS)
 
-    app = aioweb.Application()
+    async def renew() -> None:
+        while True:
+            await asyncio.sleep(60)
+            try:
+                session.renew_link()
+            except OSError as error:
+                log.warning("Не удалось обновить файл ссылки на панель: %s", error)
+
+    async def link_lifecycle(app: aioweb.Application):
+        task = asyncio.create_task(renew())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            session.end()
+
+    app = aioweb.Application(client_max_size=16 * 1024)
     app.router.add_get("/", show)
+    app.router.add_post("/session", session.exchange)
+    app.cleanup_ctx.append(link_lifecycle)
     return app
 
 
 async def start(loader: Loader, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> aioweb.AppRunner | None:
-    """Starts the dashboard and prints its link; None if the port can't be opened (the bot keeps running)."""
+    """Starts the dashboard and publishes its entry link in the service directory."""
     token = secrets.token_urlsafe(24)
-    runner = aioweb.AppRunner(make_app(loader, token), access_log=None)
+    try:
+        url, origin = web_access.panel_url(host, port, "UROBOROS_DASHBOARD_ORIGIN")
+    except ValueError as error:
+        log.warning("Панель состояния не запущена: %s", error)
+        return None
+    access = web_access.PanelAccess(token, name="dashboard", session_age=SESSION_LIFETIME, origin=origin)
+    runner = aioweb.AppRunner(make_app(loader, token, access=access), access_log=None)
     await runner.setup()
     try:
         await aioweb.TCPSite(runner, host, port).start()
+        if port == 0 and origin is None:
+            url, _ = web_access.panel_url(host, runner.addresses[0][1], "UROBOROS_DASHBOARD_ORIGIN")
+        path = access.publish(loader.modules_dir.parent, url)
     except OSError as e:
         await runner.cleanup()
         log.warning("Панель состояния не запущена на %s:%d: %s", host, port, e)
         return None
-    shown_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-    # The token goes to the console only: the log file can be sent to chats with .logs.
-    lines = ["", "Панель состояния (только чтение):", f"  http://{shown_host}:{port}/?token={token}", ""]
-    if host != DEFAULT_HOST:
-        lines += ["Панель доступна не только с этого компьютера: не показывайте ссылку посторонним.", ""]
-    print("\n".join(lines), flush=True)
-    log.info("Панель состояния: http://%s:%d", host, port)
+    print(f"Одноразовая ссылка на панель состояния находится в {path}", flush=True)
+    log.info("Панель состояния: %s", url)
     return runner

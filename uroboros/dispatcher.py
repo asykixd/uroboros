@@ -5,16 +5,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-import traceback
+import uuid
 from typing import TYPE_CHECKING
 
 from telethon import events
 from telethon.errors import FloodWaitError
 
-from . import utils
+from . import logs, utils
 from .database import MAIN_OWNER, Database
 from .loader import Command, Loader, LoadError
-from .ratelimit import ModuleFrozen, module_context
+from .ratelimit import ModuleFrozen
 
 if TYPE_CHECKING:
     from telethon import TelegramClient
@@ -26,6 +26,10 @@ EDIT_COMMANDS_KEY = "edit_commands"
 # Older edits are not re-run: reactions and catch-up after a reconnect also arrive as edits.
 EDIT_MAX_AGE = 300
 _HANDLED_LIMIT = 512
+_COMMAND_LIMIT = 16
+_WATCHER_LIMIT = 24
+_COMMAND_TIMEOUT = 30
+_WATCHER_TIMEOUT = 10
 
 
 def parse_command(text: str, prefix: str) -> tuple[str, str] | None:
@@ -39,6 +43,14 @@ def parse_command(text: str, prefix: str) -> tuple[str, str] | None:
     return parts[0].lower(), parts[1] if len(parts) > 1 else ""
 
 
+async def _invoke(func, message: Message) -> None:
+    try:
+        await func(message)
+    except SystemExit as error:
+        # A BaseException escaping a task can stop the loop before wait_for returns it.
+        raise RuntimeError("SystemExit в обработчике модуля") from error
+
+
 class Dispatcher:
     def __init__(self, client: TelegramClient, db: Database, loader: Loader):
         self.client = client
@@ -46,6 +58,7 @@ class Dispatcher:
         self.loader = loader
         loader.dispatcher = self
         self._running: set[tuple] = set()
+        self._watching = 0
         # Command text already run per message: an edit that doesn't change it (a reaction) is skipped.
         self._handled: dict[tuple, str] = {}
 
@@ -72,7 +85,7 @@ class Dispatcher:
         message = event.message
         await self._handle_command(message)
 
-        watchers = [w for w in self.loader.watchers if self._safe_match(w, message)]
+        watchers = self.loader.watchers[:]
         if watchers:
             await asyncio.gather(*(self._run_watcher(w, message) for w in watchers))
 
@@ -104,7 +117,11 @@ class Dispatcher:
         command = self.resolve(parsed[0])
         if command is None or not self.may_run(command, message):
             return
+        if len(self._running) >= _COMMAND_LIMIT and not getattr(command.module, "is_builtin", False):
+            return
         key = utils._message_key(message)
+        if key[1] is not None and (key in self._running or self._handled.get(key) == message.raw_text):
+            return
         self._remember_handled(key, message.raw_text)
         self._running.add(key)
         try:
@@ -124,23 +141,20 @@ class Dispatcher:
             return True
         return self.loader.security.can_run(command, message.sender_id)
 
-    @staticmethod
-    def _safe_match(watcher, message) -> bool:
-        try:
-            return watcher.matches(message)
-        except Exception:
-            log.exception("Ошибка в фильтре вотчера %s", watcher.module.name)
-            return False
-
     async def _run_command(self, command: Command, used_name: str, message: Message) -> None:
         try:
-            reason = command.info.rejection(message)
+            with self.loader.handler_context(command.module) as active:
+                if not active:
+                    return
+                reason = command.info.rejection(message)
+                if reason is None:
+                    await self._timed(command, message)
             if reason is not None:
                 await utils.answer(message, f"🚫 <b>{utils.escape_html(reason)}</b>")
-                return
-            await self._timed(command, message)
         except LoadError as e:
-            await self._report(message, used_name, utils.quote(utils.escape_html(e)))
+            await self._report(message, used_name, utils.quote(utils.escape_html(logs.redact(str(e)))))
+        except asyncio.TimeoutError:
+            await self._report(message, used_name, utils.quote("Истёк срок выполнения команды"))
         except FloodWaitError as e:
             # Короткие ожидания (до flood_sleep_threshold) Telethon выжидает сам, сюда доходят длинные.
             log.warning("Команда %s: флуд-лимит Telegram, ждать %d с", used_name, e.seconds)
@@ -152,22 +166,23 @@ class Dispatcher:
                 ),
             )
         except (Exception, SystemExit):  # sys.exit() в модуле не должен останавливать бота
-            log.exception("Ошибка в команде %s", used_name)
-            tb = traceback.format_exc(limit=-5)
-            await self._report(
-                message, used_name, utils.quote(f"<code>{utils.escape_html(tb[-3000:])}</code>", expandable=True)
-            )
+            error_id = uuid.uuid4().hex[:12]
+            log.exception("Ошибка в команде %s [%s]", used_name, error_id)
+            await self._report(message, used_name, f"Код ошибки <code>{error_id}</code>")
 
     async def _timed(self, command: Command, message: Message) -> None:
         stats = self.loader.stats
         started = stats.clock()
         failed = True
         try:
-            with module_context(command.module):
+            if command.module is None or getattr(command.module, "is_builtin", False):
                 await command.func(message)
+            else:
+                await asyncio.wait_for(_invoke(command.func, message), _COMMAND_TIMEOUT)
             failed = False
         finally:
-            stats.record_command(command.module.name, command.name, stats.clock() - started, failed=failed)
+            module_name = command.module.name if command.module is not None else "Uroboros"
+            stats.record_command(module_name, command.name, stats.clock() - started, failed=failed)
 
     async def _report(self, message: Message, used_name: str, body: str) -> None:
         text = f"❌ <b>Ошибка в команде</b> <code>{utils.escape_html(self.prefix + used_name)}</code>\n{body}"
@@ -179,9 +194,13 @@ class Dispatcher:
             log.exception("Не удалось отправить сообщение об ошибке")
 
     async def _run_watcher(self, watcher, message: Message) -> None:
+        if self._watching >= _WATCHER_LIMIT:
+            return
+        self._watching += 1
         try:
-            with module_context(watcher.module):
-                await watcher.func(message)
+            with self.loader.handler_context(watcher.module) as active:
+                if active and watcher.matches(message):
+                    await asyncio.wait_for(_invoke(watcher.func, message), _WATCHER_TIMEOUT)
         except ModuleFrozen:
             pass  # о заморозке уже сообщили, вотчер просто пропускает сообщения
         except FloodWaitError as e:
@@ -189,3 +208,5 @@ class Dispatcher:
         except (Exception, SystemExit):
             log.exception("Ошибка в вотчере модуля %s", watcher.module.name)
             self.loader.stats.watcher_errors[watcher.module.name] += 1
+        finally:
+            self._watching -= 1

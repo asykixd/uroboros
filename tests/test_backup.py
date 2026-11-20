@@ -44,7 +44,7 @@ def test_roundtrip(db, tmp_path):
 
     assert restored.modules == ["demo"]
     assert target.get(MAIN_OWNER, "prefix") == "!"
-    assert target.get(LOADER_OWNER, "installed") == {"demo": "https://example.com/demo.py"}
+    assert target.get(LOADER_OWNER, "installed") == {"demo": "file:backup/demo.py"}
     assert target.get("Old", "key") is None
     assert (dst_dir / "demo.py").read_text(encoding="utf-8") == MODULE
     assert not (dst_dir / "stale.py").exists()
@@ -53,8 +53,11 @@ def test_roundtrip(db, tmp_path):
 
 def test_archive_never_contains_session(db, tmp_path):
     (tmp_path / "uroboros.session").write_text("secret", encoding="utf-8")
-    names = zipfile.ZipFile(io.BytesIO(backup.create(db, tmp_path / "modules"))).namelist()
-    assert names == [backup.MANIFEST, backup.DB_FILE]
+    db.set("uroboros.inline", "token", "private-bot-token")
+    db.set("Example", "nested", ["private-bot-token"])
+    with zipfile.ZipFile(io.BytesIO(backup.create(db, tmp_path / "modules"))) as archive:
+        assert archive.namelist() == [backup.MANIFEST, backup.DB_FILE]
+        assert b"private-bot-token" not in archive.read(backup.DB_FILE)
 
 
 @pytest.mark.parametrize(
@@ -87,8 +90,8 @@ def run_restore(loader, data, text=".restore"):
         class file:
             size = len(data)
 
-        async def download_media(self, _):
-            return data
+        async def download_media(self, file):
+            file.write(data)
 
     message = FakeMessage(text)
 
@@ -111,7 +114,9 @@ def test_restore_command_writes_db_in_main_thread(builtin_loader):
     loader.security.me_id = 1
     asyncio.run(loader.install(MODULE, "https://example.com/demo.py"))
     data = backup.create(loader.db, loader.modules_dir, owner=1)
-    message, restarted = run_restore(loader, data)
+    preview, restarted = run_restore(loader, data)
+    assert not restarted and "Предварительный просмотр" in preview.edits[-1]
+    message, restarted = run_restore(loader, data, ".restore -f")
     assert message.edits[-1].startswith("✅")
     assert restarted == [message]
 
@@ -155,6 +160,82 @@ def test_restored_db_ignores_writes_until_restart(db, tmp_path):
     target.delete(MAIN_OWNER, "prefix")
     assert target.get("Backup", "last_auto") is None
     target.close()
+
+
+def test_import_preserves_local_privileges_even_with_matching_owner(builtin_loader):
+    loader = builtin_loader
+    loader.security.me_id = 1
+    loader.db.set(SECURITY_OWNER, "sudo", [5])
+    loader.db.set("Loader", "approved_repos", ["local/repo"])
+    asyncio.run(loader.install(MODULE, "file:demo.py"))
+    loader.guard.set_trusted("demo", True)
+    dump = {
+        SECURITY_OWNER: {"sudo": [9]},
+        "Loader": {"approved_repos": ["archive/repo"]},
+        LOADER_OWNER: {"installed": {"demo": "https://example.org/demo.py"}, "trusted": ["demo"]},
+    }
+    data = make_zip({"manifest.json": '{"owner": 1}', "db.json": json.dumps(dump), "modules/demo.py": MODULE + "\n"})
+    assert run_restore(loader, data, ".restore -f")[1]
+    assert loader.db.get(SECURITY_OWNER, "sudo") == [5]
+    assert loader.db.get("Loader", "approved_repos") == ["local/repo"]
+    assert loader.db.get(LOADER_OWNER, "installed") == {"demo": "file:backup/demo.py"}
+    assert not loader.guard.trusted()
+
+
+def test_full_restore_requires_archive_from_same_installation(db, tmp_path):
+    src_dir = tmp_path / "modules"
+    db.set(SECURITY_OWNER, "sudo", [5])
+    db.set("uroboros.inline", "token", "private-inline-token")
+    data = backup.create(db, src_dir, full=True)
+    assert data.startswith(backup.FULL_HEADER) and b"private-inline-token" not in data
+    other = tmp_path / "other" / "modules"
+    with pytest.raises(backup.BackupError, match="не подтверждён"):
+        backup.restore(data, db, other, full=True)
+    modified = data[:-1] + bytes([data[-1] ^ 1])
+    with pytest.raises(backup.BackupError, match="не подтверждён"):
+        backup.restore(modified, db, src_dir, full=True)
+    db.set(SECURITY_OWNER, "sudo", [1])
+    backup.restore(data, db, src_dir, full=True)
+    assert db.get(SECURITY_OWNER, "sudo") == [5]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_restore_recovers_after_interruption_around_database_commit(tmp_path, monkeypatch, committed):
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    (modules / "old.py").write_text("old", encoding="utf-8")
+    db_path = tmp_path / "uroboros.db"
+    db = Database(db_path)
+    db.set("Example", "version", "old")
+    replace = db.replace_all
+
+    def interrupt(dump, *, restore_id):
+        if committed:
+            replace(dump, restore_id=restore_id)
+        raise SystemExit("interrupted")
+
+    monkeypatch.setattr(db, "replace_all", interrupt)
+    with pytest.raises(SystemExit, match="interrupted"):
+        backup.apply({"Example": {"version": "new"}}, {"new": "new"}, db, modules)
+    db.close()
+
+    reopened = Database(db_path)
+    try:
+        backup.recover(reopened, modules)
+        version = "new" if committed else "old"
+        assert reopened.get("Example", "version") == version
+        assert {path.name: path.read_text("utf-8") for path in modules.glob("*.py")} == {f"{version}.py": version}
+    finally:
+        reopened.close()
+
+
+def test_download_budget_counts_actual_bytes(monkeypatch):
+    monkeypatch.setattr(backup, "MAX_ARCHIVE", 5)
+    with backup.IncomingArchive() as buffer:
+        buffer.write(b"1234")
+        with pytest.raises(backup.BackupError, match="Архив больше"):
+            buffer.write(b"56")
+        assert buffer.getvalue() == b"1234"
 
 
 def test_autobackup_schedule(builtin_loader):
@@ -250,7 +331,7 @@ def test_backup_auto_subcommand(builtin_loader):
     message = FakeMessage(".backup auto 24 7")
     asyncio.run(module.backup_cmd(message))
     assert module.config["interval"] == 24 and module.config["keep"] == 7
-    assert "включён" in message.edits[-1] and "токен" in message.edits[-1]
+    assert "включён" in message.edits[-1] and "приватный чат" in message.edits[-1]
 
     message = FakeMessage(".backup auto off")
     asyncio.run(module.backup_cmd(message))

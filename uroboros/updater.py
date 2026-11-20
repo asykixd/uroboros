@@ -11,16 +11,23 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.metadata
 import json
 import os
 import re
 import sys
+import tempfile
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
-from . import github
+from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
+from packaging.version import InvalidVersion, Version
+
+from . import github, processes, service_state, update_dependencies
 from .download import download_source
 from .errors import LoadError
 
@@ -34,8 +41,14 @@ BRANCHES = ("master", "dev")
 PYPI_URL = "https://pypi.org/pypi/{}/json"
 VERSION_KEY_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(.*)$")
 GITHUB_REPO = "asykixd/uroboros"
+RELEASE_REMOTE = f"https://github.com/{GITHUB_REPO}"
 ARCHIVE_URL = "https://github.com/{repo}/archive/{sha}.zip"
-ARCHIVE_RE = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+/archive/([0-9a-f]{40})\.zip$")
+ARCHIVE_RE = re.compile(rf"https://github\.com/{GITHUB_REPO}/archive/([0-9a-f]{{40}})\.zip\Z")
+DIST_NAME = "uroboros-userbot"
+PYPI_INDEX = "https://pypi.org/simple"
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+RELEASE_LIMIT = 16 * 1024 * 1024
 
 
 class UpdateError(LoadError):
@@ -58,7 +71,11 @@ class Rollback:
     """How to return to the version installed before an update (see ``healthcheck``)."""
 
     kind: str  # "git" or "pip"
-    ref: str  # git: commit SHA or branch; pip: what to reinstall
+    ref: str  # git: commit SHA; pip: previous official source
+    branch: str = ""
+    wheel: str = ""
+    digest: str = ""
+    dependencies: str = ""
 
 
 @dataclass
@@ -78,16 +95,13 @@ def is_git_checkout() -> bool:
 
 
 async def run_process(*args: str) -> tuple[int, str]:
-    """Запускает процесс и возвращает код выхода и весь вывод."""
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
+    """Run an updater subprocess with a time and output budget."""
+    return await processes.run(
+        args,
+        timeout=900,
+        limit=1024 * 1024,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},  # git не должен ждать логин в консоли
     )
-    output, _ = await proc.communicate()
-    assert proc.returncode is not None  # set once communicate() returns
-    return proc.returncode, output.decode(errors="replace").strip()
 
 
 async def git(*args: str) -> tuple[int, str]:
@@ -119,20 +133,18 @@ async def check(channel: str) -> Update | None:
     """Скачивает новости канала. Есть что ставить — ``Update``, нет — None."""
     if channel not in CHANNELS:
         raise UpdateError(f"Канал — {' или '.join(CHANNELS)}")
-    await _git_ok("fetch", "--tags", "--quiet", "origin")
     if channel == "beta":
+        await _git_ok("fetch", "--quiet", "origin")
         branch = await _git_ok("rev-parse", "--abbrev-ref", "HEAD")
         if branch == "HEAD":
             raise UpdateError("Репозиторий не на ветке (detached HEAD): переключитесь на master")
         target = label = f"origin/{branch}"
+        sha = await _git_ok("rev-parse", f"{target}^{{commit}}")
     else:
-        tag = latest_tag((await _git_ok("tag", "--list", "v*")).split())
-        if tag is None:
-            raise UpdateError("В канале stable ещё нет релизов")
-        target = label = tag
+        target, sha = await _stable_target()
+        label = target
 
     head = await _git_ok("rev-parse", "HEAD")
-    sha = await _git_ok("rev-parse", f"{target}^{{commit}}")
     if head == sha:
         return None
     code, _ = await git("merge-base", "--is-ancestor", "HEAD", sha)
@@ -145,14 +157,33 @@ async def check(channel: str) -> Update | None:
     return Update(target=target, label=label, sha=sha, commits=[line for line in log.splitlines() if line])
 
 
-async def install(update: Update) -> Rollback:
+async def _stable_target() -> tuple[str, str]:
+    advertised = await _git_ok("ls-remote", "--tags", RELEASE_REMOTE, "refs/tags/v*")
+    refs = {}
+    prefix = "refs/tags/"
+    for line in advertised.splitlines():
+        digest, _, ref = line.partition("\t")
+        if SHA_RE.fullmatch(digest) and ref.startswith(prefix):
+            refs[ref.removeprefix(prefix)] = digest
+    tag = latest_tag([name for name in refs if not name.endswith("^{}")])
+    if tag is None:
+        raise UpdateError("В канале stable ещё нет релизов")
+    await _git_ok("fetch", "--quiet", "--no-tags", RELEASE_REMOTE, f"refs/tags/{tag}")
+    sha = await _git_ok("rev-parse", "FETCH_HEAD^{commit}")
+    if sha != refs.get(f"{tag}^{{}}", refs[tag]):
+        raise UpdateError(f"Тег {tag} изменился во время загрузки")
+    return tag, sha
+
+
+async def install(update: Update, *, data_dir: Path | None = None) -> Rollback:
     """Перематывает на ``update`` и ставит зависимости. При ошибке откатывает git и бросает ``UpdateError``."""
     old = await _git_ok("rev-parse", "HEAD")
+    dependencies = await _prepare_dependencies(data_dir)
     code, output = await git("merge", "--ff-only", update.sha)
     if code != 0:
         raise UpdateError(f"Не удалось обновиться: {output[-500:]}")
-    await _finish(("reset", "--keep", old))
-    return Rollback("git", old)
+    await _finish(("reset", "--keep", old), data_dir, dependencies)
+    return Rollback("git", old, dependencies=dependencies)
 
 
 @dataclass
@@ -187,8 +218,10 @@ async def prepare_switch(branch: str, current_version: str) -> Switch:
     return Switch(branch, previous, match[1] if match else "?", current_version)
 
 
-async def switch(target: Switch) -> Rollback:
+async def switch(target: Switch, *, data_dir: Path | None = None) -> Rollback:
     """Переходит на ветку и ставит зависимости. При ошибке возвращает прежнюю ветку и бросает ``UpdateError``."""
+    old = await _git_ok("rev-parse", "HEAD")
+    dependencies = await _prepare_dependencies(data_dir)
     code, _ = await git("rev-parse", "--verify", "--quiet", f"refs/heads/{target.branch}")
     if code == 0:
         await _git_ok("switch", target.branch)
@@ -203,11 +236,11 @@ async def switch(target: Switch) -> Rollback:
             )
     else:
         await _git_ok("switch", "--track", "-c", target.branch, f"origin/{target.branch}")
-    await _finish(("switch", target.previous))
-    return Rollback("git", target.previous)
+    await _finish(("switch", target.previous), data_dir, dependencies)
+    return Rollback("git", old, branch=target.previous, dependencies=dependencies)
 
 
-async def _finish(rollback: tuple[str, ...]) -> None:
+async def _finish(rollback: tuple[str, ...], data_dir: Path | None, dependencies: str) -> None:
     """Ставит зависимости и проверяет, что новая версия импортируется. Нет — ``git <rollback>``."""
     # Новые зависимости ставятся до рестарта: если не встанут, бот после рестарта не запустится.
     stage = "Не удалось установить зависимости"
@@ -221,7 +254,28 @@ async def _finish(rollback: tuple[str, ...]) -> None:
         return
 
     rollback_code, rollback_output = await git(*rollback)
+    if rollback_code == 0 and data_dir is not None and dependencies:
+        rollback_code, rollback_output = await _restore_dependencies(data_dir, dependencies)
     raise InstallError(stage, output[-2000:], rolled_back=rollback_code == 0, rollback_output=rollback_output)
+
+
+async def _prepare_dependencies(data_dir: Path | None) -> str:
+    if data_dir is None:
+        return ""
+    try:
+        return await asyncio.to_thread(update_dependencies.prepare, data_dir)
+    except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as error:
+        raise UpdateError(f"Не удалось сохранить прежние зависимости: {error}") from error
+
+
+async def _restore_dependencies(data_dir: Path, digest: str) -> tuple[int, str]:
+    try:
+        code, output = await run_process(*update_dependencies.step(data_dir, digest))
+        if code == 0:
+            update_dependencies.discard(data_dir, digest)
+        return code, output
+    except (OSError, ValueError) as error:
+        return 1, str(error)
 
 
 # --- установка через pip ---
@@ -233,7 +287,7 @@ def distribution() -> str | None:
         names = importlib.metadata.packages_distributions().get("uroboros") or []
     except Exception:
         return None
-    return names[0] if names else None
+    return next((name for name in names if canonicalize_name(name) == DIST_NAME), None)
 
 
 def is_pip_install() -> bool:
@@ -263,9 +317,8 @@ def latest_release(releases: dict[str, list], channel: str) -> str | None:
 
 
 def _pypi_releases(dist: str) -> dict[str, list]:
-    request = urllib.request.Request(PYPI_URL.format(dist), headers={"User-Agent": "Uroboros"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)["releases"]
+    data = _release_fetch(PYPI_URL.format(dist), 4 * 1024 * 1024, ("pypi.org",))
+    return json.loads(data)["releases"]
 
 
 async def _releases(dist: str) -> dict[str, list]:
@@ -314,6 +367,127 @@ def _current_spec(dist: str, current: str) -> str:
     return archive_url(sha) if sha else f"{dist}=={current}"
 
 
+def official_spec(spec: str) -> bool:
+    if ARCHIVE_RE.fullmatch(spec):
+        return True
+    name, separator, version = spec.partition("==")
+    if name != DIST_NAME or not separator or not version or version != version.strip():
+        return False
+    try:
+        Version(version)
+    except InvalidVersion:
+        return False
+    return True
+
+
+def official_installation() -> str | None:
+    if distribution() is None:
+        return None
+    url = _direct_url()
+    if url:
+        return url if ARCHIVE_RE.fullmatch(url) else None
+    try:
+        spec = f"{DIST_NAME}=={importlib.metadata.version(DIST_NAME)}"
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    return spec if official_spec(spec) else None
+
+
+def _wheel_matches(ref: str, name: str) -> bool:
+    if re.fullmatch(r"[A-Za-z0-9_.+-]+\.whl", name) is None or not official_spec(ref):
+        return False
+    try:
+        dist, version, _, _ = parse_wheel_filename(name)
+    except InvalidWheelFilename:
+        return False
+    return dist == DIST_NAME and (ARCHIVE_RE.fullmatch(ref) is not None or version == Version(ref.partition("==")[2]))
+
+
+def _wheel_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(65536), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def rollback_wheel(data_dir: Path, rollback: Rollback) -> Path:
+    if not SHA256_RE.fullmatch(rollback.digest) or not _wheel_matches(rollback.ref, rollback.wheel):
+        raise ValueError("Invalid rollback wheel metadata")
+    root = service_state.directory(data_dir) / rollback.digest
+    path = root / rollback.wheel
+    if path.resolve() != path or _wheel_digest(path) != rollback.digest:
+        raise ValueError("Invalid rollback wheel contents")
+    return path
+
+
+async def _prepare_wheel(data_dir: Path, expected: str) -> Rollback:
+    ref = official_installation()
+    if ref is None or (not ARCHIVE_RE.fullmatch(ref) and Version(ref.partition("==")[2]) != Version(expected)):
+        raise UpdateError("Текущую установку Uroboros не удалось связать с официальным источником")
+    try:
+        root = service_state.directory(data_dir)
+        root.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="wheel-", dir=root) as staging:
+            code, output = await run_process(
+                sys.executable,
+                "-m",
+                "pip",
+                "--isolated",
+                "wheel",
+                "--no-deps",
+                "--no-cache-dir",
+                "--index-url",
+                PYPI_INDEX,
+                "--wheel-dir",
+                staging,
+                ref,
+            )
+            wheels = list(Path(staging).glob("*.whl"))
+            if code or len(wheels) != 1 or not _wheel_matches(ref, wheels[0].name):
+                raise UpdateError(f"Не удалось подготовить локальный пакет для отката: {output[-700:]}")
+            wheel = wheels[0]
+            digest = _wheel_digest(wheel)
+            target = root / digest / wheel.name
+            if target.resolve() != target:
+                raise OSError("Rollback wheel directory must not be redirected")
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            wheel.replace(target)
+    except OSError as error:
+        raise UpdateError(f"Не удалось сохранить пакет отката: {error}") from error
+    return Rollback("pip", ref, wheel=target.name, digest=digest)
+
+
+def wheel_install_step(path: Path) -> tuple[str, ...]:
+    return (
+        sys.executable,
+        "-m",
+        "pip",
+        "--isolated",
+        "install",
+        "--disable-pip-version-check",
+        "--no-index",
+        "--no-deps",
+        "--force-reinstall",
+        str(path),
+    )
+
+
+def restore_pip_origin(ref: str) -> None:
+    """Keep the previous source metadata after installing its locally prepared wheel."""
+    dist = importlib.metadata.distribution(DIST_NAME)
+    for file in dist.files or ():
+        if file.name != "METADATA" or not file.parent.name.endswith(".dist-info"):
+            continue
+        path = Path(str(dist.locate_file(file))).with_name("direct_url.json")
+        if ARCHIVE_RE.fullmatch(ref):
+            path.write_text(json.dumps({"url": ref, "archive_info": {}}), "utf-8")
+        else:
+            path.unlink(missing_ok=True)
+        return
+    raise OSError("Missing Uroboros distribution metadata")
+
+
 async def _dev_head() -> str:
     try:
         return await asyncio.to_thread(github.resolve_commit, GITHUB_REPO, "dev")
@@ -358,11 +532,119 @@ async def check_pip(channel: str, current: str) -> Update | None:
     return Update(target=f"{dist}=={latest}", label=f"PyPI {latest}", sha=latest)
 
 
-async def install_pip(update: Update, current: str) -> Rollback:
+async def install_pip(update: Update, current: str, *, data_dir: Path | None = None) -> Rollback:
     """Ставит версию с PyPI или архив dev. Если она не встала или не запускается — возвращает ``current``."""
-    previous = _current_spec(_require_dist(), current)
-    await _pip_replace(update.target, previous)
-    return Rollback("pip", previous)
+    dependencies = await _prepare_dependencies(data_dir)
+    if data_dir is not None and not ARCHIVE_RE.fullmatch(update.target):
+        with tempfile.TemporaryDirectory(prefix="uroboros-release-") as temp:
+            command = await asyncio.to_thread(_prepare_pip_release, update.target, Path(temp))
+            previous = await _prepare_wheel(data_dir, current)
+            previous.dependencies = dependencies
+            await _pip_replace(update.target, previous, data_dir, verified_install=command)
+            return previous
+    previous = (
+        await _prepare_wheel(data_dir, current)
+        if data_dir is not None
+        else Rollback("pip", _current_spec(_require_dist(), current))
+    )
+    previous.dependencies = dependencies
+    await _pip_replace(update.target, previous, data_dir)
+    return previous
+
+
+def _release_fetch(url: str, limit: int, hosts: tuple[str, ...]) -> bytes:
+    def allowed(value: str) -> bool:
+        parsed = urlsplit(value)
+        return parsed.scheme == "https" and parsed.netloc in hosts
+
+    if not allowed(url):
+        raise ValueError("Unexpected release asset source")
+
+    class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not allowed(newurl):
+                raise ValueError("Unexpected release asset redirect")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(ReleaseRedirect)
+    request = urllib.request.Request(url, headers={"User-Agent": "Uroboros"})
+    with opener.open(request, timeout=30) as response:
+        if not allowed(response.geturl()):
+            raise ValueError("Unexpected release asset redirect")
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Release asset exceeds size limit")
+    return data
+
+
+def _prepare_pip_release(spec: str, path: Path) -> tuple[str, ...]:
+    """Require the same wheel digest in GitHub release metadata, PyPI and the downloaded file."""
+    if not official_spec(spec) or ARCHIVE_RE.fullmatch(spec):
+        raise UpdateError("Ожидалась точная версия официального пакета Uroboros")
+    version = Version(spec.partition("==")[2])
+    tag = f"v{version}"
+    release_hosts = ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
+    try:
+        release = f"{RELEASE_REMOTE}/releases/download/{tag}"
+        try:
+            metadata = _release_fetch(f"{release}/release.json", 65536, release_hosts)
+        except HTTPError as error:
+            if error.code != 404 or version.dev != 0:
+                raise
+            tag = f"v{version.base_version}-dev"
+            release = f"{RELEASE_REMOTE}/releases/download/{tag}"
+            metadata = _release_fetch(f"{release}/release.json", 65536, release_hosts)
+        manifest = json.loads(metadata)
+        if (
+            manifest["schema"] != 1
+            or manifest["repository"] != GITHUB_REPO
+            or manifest["tag"] != tag
+            or manifest["version"] != str(version)
+            or not SHA_RE.fullmatch(manifest["commit"])
+            or manifest["commit"] != github.resolve_commit(GITHUB_REPO, f"refs/tags/{tag}")
+        ):
+            raise ValueError("Release source metadata does not match the official tag")
+        hashes = manifest["sha256"]
+        urls = json.loads(
+            _release_fetch(f"https://pypi.org/pypi/{DIST_NAME}/{version}/json", 512 * 1024, ("pypi.org",))
+        )["urls"]
+        candidates = [
+            item
+            for item in urls
+            if not item.get("yanked")
+            and item["filename"].endswith("-py3-none-any.whl")
+            and _wheel_matches(spec, item["filename"])
+        ]
+        if len(candidates) != 1:
+            raise ValueError("Expected one universal Uroboros wheel")
+        artifact = candidates[0]
+        filename, digest = artifact["filename"], artifact["digests"]["sha256"]
+        if not SHA256_RE.fullmatch(digest) or hashes.get(filename) != digest:
+            raise ValueError("The wheel digest on PyPI differs from the release manifest")
+        wheel = _release_fetch(artifact["url"], RELEASE_LIMIT, ("files.pythonhosted.org",))
+        lock = _release_fetch(f"{release}/constraints.txt", 65536, release_hosts)
+        if hashlib.sha256(wheel).hexdigest() != digest or hashlib.sha256(lock).hexdigest() != hashes.get(
+            "constraints.txt"
+        ):
+            raise ValueError("The downloaded bytes differ from the release manifest")
+        (path / filename).write_bytes(wheel)
+        (path / "constraints.txt").write_bytes(lock)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise UpdateError(f"Не удалось проверить релиз {version}: {error}") from error
+    return (
+        sys.executable,
+        "-m",
+        "pip",
+        "--isolated",
+        "install",
+        "-q",
+        "--disable-pip-version-check",
+        "--index-url",
+        PYPI_INDEX,
+        "--constraint",
+        str(path / "constraints.txt"),
+        str(path / filename),
+    )
 
 
 async def prepare_switch_pip(branch: str, current_version: str) -> Switch:
@@ -384,11 +666,10 @@ async def prepare_switch_pip(branch: str, current_version: str) -> Switch:
     return Switch(branch, previous, version, current_version, spec=f"{dist}=={version}")
 
 
-async def switch_pip(target: Switch) -> Rollback:
+async def switch_pip(target: Switch, *, data_dir: Path | None = None) -> Rollback:
     """Ставит ветку через pip. При ошибке возвращает прежнюю версию и бросает ``InstallError``."""
-    previous = _current_spec(_require_dist(), target.current_version)
-    await _pip_replace(target.spec, previous)
-    return Rollback("pip", previous)
+    update = Update(target.spec, target.branch, target.version)
+    return await install_pip(update, target.current_version, data_dir=data_dir)
 
 
 def _pip_steps(spec: str) -> list[tuple[str, ...]]:
@@ -409,13 +690,31 @@ async def _run_steps(spec: str) -> tuple[int, str]:
     return code, output
 
 
-async def _pip_replace(spec: str, rollback_spec: str) -> None:
+async def _pip_replace(
+    spec: str, previous: Rollback, data_dir: Path | None, *, verified_install: tuple[str, ...] | None = None
+) -> None:
     stage = "Не удалось установить новую версию"
-    code, output = await _run_steps(spec)
+    code, output = await run_process(*verified_install) if verified_install is not None else await _run_steps(spec)
+    if code == 0 and verified_install is not None:
+        try:
+            restore_pip_origin(spec)
+        except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as error:
+            code, output = 1, str(error)
     if code == 0:
         stage = "Новая версия не запускается"
         code, output = await run_process(sys.executable, "-c", "import uroboros.main")
     if code == 0:
         return
-    rollback, rollback_output = await _run_steps(rollback_spec)
+    if data_dir is None:
+        rollback, rollback_output = await _run_steps(previous.ref)
+    else:
+        try:
+            path = rollback_wheel(data_dir, previous)
+            rollback, rollback_output = await run_process(*wheel_install_step(path))
+            if rollback == 0 and previous.dependencies:
+                rollback, rollback_output = await _restore_dependencies(data_dir, previous.dependencies)
+            if rollback == 0:
+                restore_pip_origin(previous.ref)
+        except (OSError, ValueError) as error:
+            rollback, rollback_output = 1, str(error)
     raise InstallError(stage, output[-2000:], rolled_back=rollback == 0, rollback_output=rollback_output)

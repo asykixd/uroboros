@@ -14,6 +14,7 @@ WorkingDirectory=%h/uroboros
 ExecStart=%h/uroboros/.venv/bin/python -m uroboros --cli
 Environment=PYTHONUNBUFFERED=1
 StandardInput=null
+NoNewPrivileges=true
 Restart=on-failure
 RestartSec=15
 

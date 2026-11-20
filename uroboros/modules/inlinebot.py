@@ -11,7 +11,7 @@ class InlineBot(Module):
         "enable_hint": "turn on: <code>inlinebot on</code>",
         "configuring": "⏳ <b>Setting up the inline bot...</b>",
         "unknown": "❌ <b>Didn't understand</b>",
-        "use_token": "🔑 <code>inlinebot token</code> — your own bot",
+        "use_token": "🔑 Set <code>UROBOROS_BOT_TOKEN</code> on the host to use your own bot",
         "use_new": "🆕 <code>inlinebot new</code> — create a new one",
         "not_running": "❌ <b>The inline bot isn't running</b>",
         "reason_in_logs": "the reason is in the logs (.logs)",
@@ -24,14 +24,14 @@ class InlineBot(Module):
     strings_ru = {
         "_cls_doc": "Inline-бот: кнопки и формы",
         "_cmd_doc_inlinebot": (
-            "[токен | new | on | off] — состояние inline-бота, свой токен, новый бот, включить или выключить"
+            "[new | on | off] — статус, создать, включить или выключить. Свой бот через UROBOROS_BOT_TOKEN"
         ),
         "unavailable": "❌ <b>Inline-бот недоступен</b>",
         "disabled": "🤖 <b>Inline-бот выключен</b>",
         "enable_hint": "включить: <code>inlinebot on</code>",
         "configuring": "⏳ <b>Настраиваю inline-бота...</b>",
         "unknown": "❌ <b>Не понял</b>",
-        "use_token": "🔑 <code>inlinebot токен</code> — свой бот",
+        "use_token": "🔑 Для своего бота задайте <code>UROBOROS_BOT_TOKEN</code> на хосте",
         "use_new": "🆕 <code>inlinebot new</code> — создать нового",
         "not_running": "❌ <b>Inline-бот не запущен</b>",
         "reason_in_logs": "причина в логах (.logs)",
@@ -44,7 +44,7 @@ class InlineBot(Module):
 
     @command("inlinebot", access="owner", emoji="🤖")
     async def inlinebot(self, message):
-        """[token | new | on | off] — inline bot state, your own token, a new bot, turn on or off"""
+        """[new | on | off] — status, create, enable or disable. Use UROBOROS_BOT_TOKEN for your own bot"""
         manager = self.loader.inline
         if manager is None:
             await utils.answer(message, self.strings("unavailable"))
@@ -55,14 +55,12 @@ class InlineBot(Module):
             await manager.disable()
             await utils.answer(message, utils.card(self.strings("disabled"), hint=self.strings("enable_hint")))
             return
-        if arg in ("on", "new") or (arg and ":" in arg):
+        if arg in ("on", "new"):
             await utils.answer(message, self.strings("configuring"))
             if arg == "on":
                 await manager.enable()
-            elif arg == "new":
-                await manager.create_bot()
             else:
-                await manager.set_token(arg)
+                await manager.create_bot()
         elif arg:
             await utils.answer(
                 message,

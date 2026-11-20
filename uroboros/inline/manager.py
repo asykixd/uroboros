@@ -22,6 +22,7 @@ import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from aiogram import Bot, Dispatcher
@@ -33,21 +34,24 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
     InlineQueryResultPhoto,
-    InputMediaPhoto,
     InputTextMessageContent,
 )
 from telethon import events
+from telethon.errors import MessageIdInvalidError
 
 from ..database import Database
 from ..errors import InlineError, LoadError
-from ..ratelimit import module_context
-from . import botfather
+from ..logs import protect
+from ..ratelimit import current_module
+from . import botfather, transport
+from .forms import FormRegistry
 from .types import KEEP, InlineCall, InlineMessage, InlineQuery, Unit, normalize_buttons
 
 if TYPE_CHECKING:
     from telethon import TelegramClient
 
     from ..loader import Loader
+    from ..types import Module
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +61,8 @@ INPUT_MARKER = "✍️ Значение отправлено"
 UPDATES = ["inline_query", "chosen_inline_result", "callback_query"]
 
 UNIT_TTL = 24 * 3600
+CONFIRM_TTL = 300
+BUTTON_PREFIX = "u$"
 MAX_UNITS = 1000
 EDIT_WAIT = 5  # сколько ждать inline_message_id после отправки формы
 STOP_TIMEOUT = 10
@@ -94,9 +100,10 @@ class InlineManager:
 
         self._dp: Any = None
         self._task: asyncio.Task | None = None
-        self._units: dict[str, Unit] = {}
-        self._buttons: dict[str, tuple[Unit, dict]] = {}
-        self._inputs: dict[str, tuple[Unit, dict]] = {}
+        self._forms = FormRegistry()
+        self._units = self._forms.units
+        self._buttons = self._forms.buttons
+        self._inputs = self._forms.inputs
 
     @property
     def ready(self) -> bool:
@@ -182,6 +189,7 @@ class InlineManager:
             raise InlineError("Неверный формат токена бота") from e
 
     async def _check_token(self, token: str) -> Any:
+        protect(token)
         bot = self._make_bot(token)
         try:
             return await self._get_me(bot)
@@ -276,6 +284,7 @@ class InlineManager:
         title: str | None = None,
         description: str | None = None,
         public: bool = False,
+        owner: Module | None = None,
     ) -> Unit:
         limit = MAX_CAPTION if photo else MAX_TEXT
         if len(text) > limit:
@@ -293,11 +302,20 @@ class InlineManager:
             description=description,
             allowed=frozenset(always_allow or ()),
             public=public,
+            owner=owner,
         )
         self._units[unit.id] = unit
         return unit
 
-    def markup(self, buttons: Any, *, stem: str | None = None, always_allow: Any = (), public: bool = False) -> Any:
+    def markup(
+        self,
+        buttons: Any,
+        *,
+        stem: str | None = None,
+        always_allow: Any = (),
+        public: bool = False,
+        owner: Module | None = None,
+    ) -> Any:
         """Клавиатура для сообщений, которые бот отправляет сам (``bot.send_message(..., reply_markup=...)``)."""
         self._require()
         self._prune()
@@ -308,6 +326,7 @@ class InlineManager:
             buttons=normalize_buttons(buttons),
             allowed=frozenset(always_allow or ()),
             public=public,
+            owner=owner,
         )
         self._units[unit.id] = unit
         return self._markup(unit)
@@ -322,6 +341,7 @@ class InlineManager:
         photo: str | None = None,
         always_allow: Any = (),
         public: bool = False,
+        owner: Module | None = None,
     ) -> InlineMessage:
         """Отправляет форму вместо своего сообщения ``message`` (или ответом на чужое)."""
         self._require()
@@ -329,7 +349,7 @@ class InlineManager:
         sender = getattr(message, "sender_id", None)
         if not message.out and sender is not None:
             allowed.append(sender)  # команду вызвал другой пользователь — кнопки и ему
-        unit = self.new_unit(text, buttons, stem=stem, photo=photo, always_allow=allowed, public=public)
+        unit = self.new_unit(text, buttons, stem=stem, photo=photo, always_allow=allowed, public=public, owner=owner)
         try:
             await self._send(unit, message)
         except BaseException:
@@ -338,24 +358,7 @@ class InlineManager:
         return InlineMessage(self, unit)
 
     async def _send(self, unit: Unit, message: Any) -> None:
-        from telethon.errors import BotInlineDisabledError, BotResponseTimeoutError, ChatSendInlineForbiddenError
-
-        reply_to = message.reply_to_msg_id if message.out else getattr(message, "id", None)
-        try:
-            results = await self.client.inline_query(self.bot_username, unit.id)
-            if not results:
-                raise InlineError("Inline-бот не вернул форму")
-            sent = await results[0].click(message.chat_id, reply_to=reply_to)
-        except ChatSendInlineForbiddenError:
-            raise InlineError("В этом чате нельзя отправлять сообщения через inline-ботов") from None
-        except BotInlineDisabledError:
-            raise InlineError(f"У @{self.bot_username} выключен inline-режим (/setinline в @BotFather)") from None
-        except BotResponseTimeoutError:
-            raise InlineError("Inline-бот не ответил вовремя") from None
-        unit.user_message = (sent.chat_id, sent.id)
-        if message.out:
-            with contextlib.suppress(Exception):
-                await message.delete()
+        await transport.send(self.client, self.bot_username, unit, message)
 
     async def list(
         self,
@@ -365,6 +368,7 @@ class InlineManager:
         buttons: Any = None,
         stem: str | None = None,
         always_allow: Any = (),
+        owner: Module | None = None,
     ) -> InlineMessage:
         """Форма со страницами: ◀ и ▶ листают ``pages`` по кругу, ``buttons`` — под навигацией."""
         if not pages:
@@ -380,7 +384,7 @@ class InlineManager:
             page = (page + delta) % len(pages)
             await call.edit(*view())
 
-        return await self.form(message, *view(), stem=stem, always_allow=always_allow)
+        return await self.form(message, *view(), stem=stem, always_allow=always_allow, owner=owner)
 
     async def gallery(
         self,
@@ -391,6 +395,7 @@ class InlineManager:
         buttons: Any = None,
         stem: str | None = None,
         always_allow: Any = (),
+        owner: Module | None = None,
     ) -> InlineMessage:
         """Галерея картинок по ссылкам: список листается ◀ ▶, функция даёт новую картинку по «Ещё».
 
@@ -415,6 +420,7 @@ class InlineManager:
                 photo=first,
                 stem=stem,
                 always_allow=always_allow,
+                owner=owner,
             )
 
         if not photos:
@@ -429,7 +435,7 @@ class InlineManager:
             index = (index + delta) % len(photos)
             await call.edit(*view(), photo=photos[index])
 
-        return await self.form(message, *view(), photo=photos[0], stem=stem, always_allow=always_allow)
+        return await self.form(message, *view(), photo=photos[0], stem=stem, always_allow=always_allow, owner=owner)
 
     @staticmethod
     def _nav(current: int, total: int, turn: Callable) -> list[list[dict]]:
@@ -449,6 +455,10 @@ class InlineManager:
 
     async def edit(self, unit: Unit, text: str | None, buttons: Any = KEEP, *, photo: str | None = None) -> None:
         self._require()
+        context = current_module.get()
+        if buttons is not KEEP and self.loader is not None and self.loader.registration(context) is not None:
+            unit.owner = context
+            unit.stem = context._stem
         new_buttons = unit.buttons if buttons is KEEP else normalize_buttons(buttons)
         new_text = unit.text if text is None else text
         if len(new_text) > (MAX_CAPTION if photo or unit.photo else MAX_TEXT):
@@ -458,59 +468,50 @@ class InlineManager:
         markup = self._markup(unit)
 
         try:
-            if photo is not None:
-                unit.photo = photo
-                media = InputMediaPhoto(media=photo, caption=unit.text or None, parse_mode="HTML")
-                await self.bot.edit_message_media(media=media, reply_markup=markup, **target)
-            elif unit.photo:
-                await self.bot.edit_message_caption(caption=unit.text, reply_markup=markup, **target)
-            else:
-                await self.bot.edit_message_text(text=unit.text, reply_markup=markup, **target)
+            await transport.edit(self.bot, unit, markup, target, photo)
         except TelegramBadRequest as e:
-            if "not modified" not in str(e):
+            if transport.message_missing(e):
+                self.drop(unit)
+            elif "not modified" not in str(e):
                 raise InlineError(f"Не удалось изменить форму: {e.message}") from e
 
     async def _target(self, unit: Unit) -> dict[str, Any]:
-        if unit.inline_message_id is None and unit.bot_message is None:
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(unit.ready.wait(), EDIT_WAIT)
-        if unit.inline_message_id is not None:
-            return {"inline_message_id": unit.inline_message_id}
-        if unit.bot_message is not None:
-            return {"chat_id": unit.bot_message[0], "message_id": unit.bot_message[1]}
-        raise InlineError(
-            "Форму нельзя изменить до первого нажатия кнопки: у бота выключен inline feedback (/setinlinefeedback)"
-        )
+        return await transport.target(unit, EDIT_WAIT)
 
     async def delete(self, unit: Unit) -> None:
         self.drop(unit)
-        if unit.user_message is not None and self.client is not None:
-            await self.client.delete_messages(unit.user_message[0], [unit.user_message[1]])
-        elif unit.bot_message is not None and self.bot is not None:
-            await self.bot.delete_message(*unit.bot_message)
+        try:
+            if unit.user_message is not None and self.client is not None:
+                await self.client.delete_messages(unit.user_message[0], [unit.user_message[1]])
+            elif unit.bot_message is not None and self.bot is not None:
+                await self.bot.delete_message(*unit.bot_message)
+        except MessageIdInvalidError:
+            pass
+        except TelegramBadRequest as error:
+            if not transport.message_missing(error):
+                raise
 
     def drop(self, unit: Unit) -> None:
         """Снимает кнопки формы и забывает её."""
-        self._units.pop(unit.id, None)
-        self._forget_keys(unit)
+        self._forms.drop(unit)
 
     def release(self, stem: str) -> None:
         """Модуль выгружен: его формы больше не отвечают на нажатия."""
-        for unit in [u for u in self._units.values() if u.stem == stem]:
-            self.drop(unit)
+        self._forms.release(stem)
 
     def _forget_keys(self, unit: Unit) -> None:
-        for key in unit.keys:
-            self._buttons.pop(key, None)
-            self._inputs.pop(key, None)
-        unit.keys = []
+        self._forms.forget_keys(unit)
 
     def _prune(self) -> None:
-        deadline = time.monotonic() - UNIT_TTL
-        for unit in [u for u in self._units.values() if u.created < deadline]:
+        self._forms.prune(UNIT_TTL, MAX_UNITS)
+
+    def _available(self, unit: Unit) -> bool:
+        owner = unit.owner
+        registration = self.loader.registration(owner) if self.loader is not None and owner is not None else None
+        if not self._forms.active(unit, UNIT_TTL) or (owner and (registration is None or not registration.active)):
             self.drop(unit)
-        while len(self._units) >= MAX_UNITS:
-            self.drop(next(iter(self._units.values())))
+            return False
+        return True
 
     # --- разметка ---
 
@@ -538,7 +539,7 @@ class InlineManager:
                     unit.keys.append(key)
                     line.append(InlineKeyboardButton(text=text, switch_inline_query_current_chat=f"{key} "))
                 else:
-                    key = _new_id()
+                    key = BUTTON_PREFIX + _new_id()
                     self._buttons[key] = (unit, button)
                     unit.keys.append(key)
                     line.append(InlineKeyboardButton(text=text, callback_data=key))
@@ -586,12 +587,13 @@ class InlineManager:
     async def _inline_results(self, query: Any) -> list[Any] | None:
         text = query.query.strip()
         unit = self._units.get(text)
-        if unit is not None:
+        if unit is not None and self._available(unit):
             return [self._result(unit)]
 
         key, _, rest = query.query.partition(" ")
-        if key in self._inputs:
-            button = self._inputs[key][1]
+        entry = self._inputs.get(key)
+        if entry is not None and self._available(entry[0]):
+            button = entry[1]
             value = rest.strip()
             return [
                 InlineQueryResultArticle(
@@ -620,7 +622,10 @@ class InlineManager:
             ][:50]
 
         inline_query = InlineQuery(query, rest.strip())
-        with module_context(handler.module):
+        assert self.loader is not None
+        with self.loader.handler_context(handler.module) as active:
+            if not active:
+                return []
             raw = await handler.func(inline_query)
         if inline_query.answered:
             return None  # обработчик ответил сам
@@ -637,6 +642,7 @@ class InlineManager:
                 public=bool(item.get("public")),
                 title=item.get("title"),
                 description=item.get("description"),
+                owner=handler.module,
             )
             results.append(self._result(unit))
         return results
@@ -645,7 +651,7 @@ class InlineManager:
         if not self._allowed(None, chosen.from_user.id):
             return
         unit = self._units.get(chosen.result_id)
-        if unit is not None:
+        if unit is not None and self._available(unit):
             unit.inline_message_id = chosen.inline_message_id or unit.inline_message_id
             unit.ready.set()
             return
@@ -655,14 +661,11 @@ class InlineManager:
             return
         unit, button = entry
         value = chosen.query.partition(" ")[2].strip()
-        if not value:
+        if not value or not self._available(unit) or not self._allowed(unit, chosen.from_user.id):
             return
         call = InlineCall(self, unit)
-        try:
-            with module_context(self._module_of(unit.stem)):
-                await button["handler"](call, value, *button.get("args", ()), **button.get("kwargs", {}))
-        except (Exception, SystemExit):
-            log.exception("Ошибка в обработчике ввода «%s»", button["text"])
+        invoke = partial(button["handler"], call, value, *button.get("args", ()), **button.get("kwargs", {}))
+        await self._guard(call, invoke, f"обработчике ввода «{button['text']}»", unit.owner)
 
     async def _on_callback(self, query: Any) -> None:
         data = query.data or ""
@@ -670,9 +673,22 @@ class InlineManager:
         if entry is not None:
             unit, button = entry
             call = InlineCall(self, unit, query)
+            if not self._available(unit):
+                await call.answer(STALE)
+                return
             if not self._allowed(unit, query.from_user.id):
                 await call.answer(FOREIGN, show_alert=True)
                 return
+            deadline = button.get("_deadline")
+            if deadline is not None:
+                if deadline <= time.monotonic():
+                    self._buttons.pop(data, None)
+                    await call.answer(STALE)
+                    return
+                if button.get("_initiator") != query.from_user.id:
+                    await call.answer(FOREIGN, show_alert=True)
+                    return
+                self._buttons.pop(data, None)
             if query.inline_message_id:
                 unit.inline_message_id = query.inline_message_id
                 unit.ready.set()
@@ -681,23 +697,29 @@ class InlineManager:
             await self._press(call, button)
             return
 
-        handlers = [h for h in (self.loader.callback_handlers if self.loader else []) if h.matches(data)]
+        handlers = []
+        if not data.startswith(BUTTON_PREFIX) and self.loader is not None:
+            handlers = [h for h in self.loader.callback_handlers if h.matches(data)]
         if not handlers:
             await InlineCall(self, Unit(id="", stem=None, text="", buttons=[]), query).answer(STALE)
             return
         if not self._allowed(None, query.from_user.id):
             await InlineCall(self, Unit(id="", stem=None, text="", buttons=[]), query).answer(FOREIGN, show_alert=True)
             return
-        call = InlineCall(self, self._unit_for_query(query, handlers[0].module._stem), query)
+        call = InlineCall(self, self._unit_for_query(query, handlers[0].module), query)
         for handler in handlers:
-            await self._guard(call, handler.func(call), f"@callback_handler модуля {handler.module.name}")
+            await self._guard(
+                call, partial(handler.func, call), f"@callback_handler модуля {handler.module.name}", handler.module
+            )
         await call.answer()
 
-    def _unit_for_query(self, query: Any, stem: str | None) -> Unit:
+    def _unit_for_query(self, query: Any, owner: Module) -> Unit:
         """Сообщение, на котором нажата кнопка с ``data``: чтобы ``call.edit`` работал и здесь."""
         message = getattr(query, "message", None)
         bot_message = (message.chat.id, message.message_id) if message is not None else None
-        for unit in self._units.values():
+        for unit in tuple(self._units.values()):
+            if not self._available(unit):
+                continue
             if query.inline_message_id and unit.inline_message_id == query.inline_message_id:
                 return unit
             if bot_message is not None and unit.bot_message == bot_message:
@@ -705,24 +727,25 @@ class InlineManager:
         self._prune()
         unit = Unit(
             id=_new_id(),
-            stem=stem,
+            stem=owner._stem,
             text=getattr(message, "html_text", None) or "",
             buttons=[],
             inline_message_id=query.inline_message_id,
             bot_message=bot_message,
+            owner=owner,
         )
         self._units[unit.id] = unit
         return unit
 
     async def _press(self, call: InlineCall, button: dict) -> None:
         if button.get("action") == "close":
-            await self._guard(call, call.delete(), "закрытии формы")
+            await self._guard(call, call.delete, "закрытии формы", call.unit.owner)
         elif button.get("confirm"):
-            await self._guard(call, self._ask_confirm(call, button), "подтверждении")
+            await self._guard(call, partial(self._ask_confirm, call, button), "подтверждении", call.unit.owner)
         else:
             callback = button["callback"]
-            coro = callback(call, *button.get("args", ()), **button.get("kwargs", {}))
-            await self._guard(call, coro, f"кнопке «{button['text']}»")
+            invoke = partial(callback, call, *button.get("args", ()), **button.get("kwargs", {}))
+            await self._guard(call, invoke, f"кнопке «{button['text']}»", call.unit.owner)
         await call.answer()
 
     async def _ask_confirm(self, call: InlineCall, button: dict) -> None:
@@ -742,17 +765,27 @@ class InlineManager:
         async def no(call: InlineCall) -> None:
             await call.edit(saved_text, saved_buttons)
 
-        await call.edit(question, [[{"text": "✅ Да", "callback": yes}, {"text": "✖️ Отмена", "callback": no}]])
+        confirm = {
+            "text": "✅ Да",
+            "callback": yes,
+            "_initiator": call.from_user.id,
+            "_deadline": time.monotonic() + CONFIRM_TTL,
+        }
+        cancel = {**confirm, "text": "✖️ Отмена", "callback": no}
+        await call.edit(question, [[confirm, cancel]])
 
-    def _module_of(self, stem: str | None) -> Any:
-        if stem is None or self.loader is None:
-            return None
-        return next((m for m in self.loader.modules.values() if m._stem == stem), None)
-
-    async def _guard(self, call: InlineCall, coro: Awaitable[Any], where: str) -> None:
+    async def _guard(
+        self, call: InlineCall, invoke: Callable[[], Awaitable[Any]], where: str, owner: Module | None
+    ) -> None:
         try:
-            with module_context(self._module_of(call.unit.stem)):
-                await coro
+            scope = (
+                self.loader.handler_context(owner)
+                if self.loader is not None and owner is not None
+                else contextlib.nullcontext(owner is None)
+            )
+            with scope as active:
+                if active:
+                    await invoke()
         except LoadError as e:
             await call.answer(str(e)[:200], show_alert=True)
         except (Exception, SystemExit):

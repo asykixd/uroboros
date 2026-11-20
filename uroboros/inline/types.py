@@ -13,6 +13,7 @@ from aiogram.exceptions import TelegramBadRequest
 from ..errors import InlineError
 
 if TYPE_CHECKING:
+    from ..types import Module
     from .manager import InlineManager
 
 # Ключи кнопки, которые определяют её действие; ровно один на кнопку.
@@ -89,6 +90,7 @@ class Unit:
     created: float = field(default_factory=time.monotonic)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     keys: list[str] = field(default_factory=list)  # callback_data и id полей ввода текущих кнопок
+    owner: Module | None = None
 
 
 class InlineMessage:
