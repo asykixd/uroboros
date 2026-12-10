@@ -36,10 +36,19 @@ jobs:
           cache-dependency-path: v2/web/package-lock.json
       - run: npm --prefix web ci
       - run: npm --prefix web run build
-      - run: python -m pip install ".[dev]"
-      - run: python -m pip check
-      - run: python -m ruff check .
-      - run: python -m ruff format --check .
-      - run: python -m pytest
-      - run: python -m build
-      - run: uroboros-v2 --help
+      - name: Test and build in an isolated Python environment
+        shell: bash
+        run: |
+          python -m venv .venv
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            source .venv/Scripts/activate
+          else
+            source .venv/bin/activate
+          fi
+          python -m pip install ".[dev]"
+          python -m pip check
+          python -m ruff check .
+          python -m ruff format --check .
+          python -m pytest
+          python -m build
+          uroboros-v2 --help
