@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Vulnerabilities go privately, see SECURITY.md. Don't attach your session, config.json or logs with personal data. English or Russian is fine.
+        Report vulnerabilities privately (see SECURITY.md). Do not attach Telegram sessions, panel tokens, or logs containing private messages. English or Russian is fine.
   - type: textarea
     id: what
     attributes:
@@ -18,18 +18,18 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. .dlm ...
+          1. Open the panel ...
         2. ...
   - type: input
     id: version
     attributes:
       label: Version and OS
-      description: From .info — Uroboros and Python versions, OS (Linux, Termux, Docker, Windows, macOS)
+      description: Uroboros 2 and Python versions, operating system, and browser if relevant
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
       label: Error or log
-      description: Error text from the bot or a log excerpt (.logs error)
+      description: Panel error or a redacted excerpt from the run log or terminal
       render: text

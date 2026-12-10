@@ -118,7 +118,7 @@ async def _run_until_exit(*coroutines: Coroutine[Any, Any, None]) -> None:
 async def _serve(data_dir: Path, store: Store, port: int, *, telegram: bool, api_only: bool) -> None:
     static_dir = None if api_only else Path(__file__).with_name("static")
     if static_dir is not None and not (static_dir / "index.html").is_file():
-        raise StartupError("Panel files are missing. Build v2/web with npm, or start with --api-only.")
+        raise StartupError("Panel files are missing. Run npm --prefix web run build, or start with --api-only.")
 
     if telegram and not (data_dir / "telegram.session").is_file():
         raise StartupError("Run uroboros-v2 login before starting Telegram automation.")

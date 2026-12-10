@@ -1,140 +1,76 @@
-<p align="center">
-  <img src="docs/assets/logo.svg" width="112" alt="Uroboros">
-</p>
+# Uroboros 2
 
-<h1 align="center">Uroboros</h1>
+[English](README.md)
 
-<p align="center">
-  Модульный юзербот для Telegram на Python и Telethon.<br>
-  Модули одной командой, кнопки и формы, защита аккаунта от вредного кода.
-</p>
+**Uroboros 2** автоматизирует задачи в вашем аккаунте Telegram. Настройте правило в браузере, проверьте его без отправки и опубликуйте. Журнал показывает, почему запуск пропущен, завершился ошибкой или требует проверки.
 
-<p align="center">
-  <a href="https://github.com/asykixd/uroboros/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/asykixd/uroboros/ci.yml?branch=master&label=тесты&style=flat-square" alt="Тесты"></a>
-  <img src="https://img.shields.io/badge/python-3.10%2B-14b8a6?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/telethon-1.x-0f766e?style=flat-square" alt="Telethon 1.x">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/лицензия-AGPL--3.0-2dd4bf?style=flat-square" alt="AGPL-3.0"></a>
-</p>
+**Текущая бета:** `2.0.0b2` в ветке `dev`. Устанавливается рядом с Uroboros 1, использует свой каталог данных и требует отдельного входа в Telegram.
 
-<p align="center">
-  <a href="https://asykixd.github.io/uroboros/ru/"><b>📚 Документация</b></a> ·
-  <a href="docs/install.ru.md"><b>🚀 Установка</b></a> ·
-  <a href="docs/commands.ru.md"><b>⌨️ Команды</b></a> ·
-  <a href="docs/modules.ru.md"><b>🧩 Писать модули</b></a> ·
-  <a href="https://github.com/asykixd/uroboros-modules"><b>📦 Модули</b></a> ·
-  <a href="README.md"><b>🇬🇧 English</b></a>
-</p>
-
-> **Хотите попробовать Uroboros 2?** [Бета-версия](v2/README.ru.md) — отдельное приложение для настройки правил Telegram в локальной веб-панели. Остальная часть страницы посвящена юзерботу Uroboros 1.
-
-<p align="center">
-  <img src="docs/assets/preview-ru.svg" width="720" alt="Сообщения Uroboros в Telegram">
-</p>
-
-## ✨ Возможности
-
-|  |  |
+| Когда запускать | Что можно сделать |
 |---|---|
-| 📦 **Модули одной командой** — `.dlm notes`, поиск `.search`, свои репозитории `.addrepo` | 🛡 **Защита аккаунта** — код модуля проверяется до установки, а во время работы модули не видят сессию |
-| 🤖 **Кнопки и формы** — встроенный inline-бот: настройки, справка, подтверждения | 🔁 **Модули Hikka и FTG** — адаптер загружает их без правок; что поддерживается — в [docs/hikka.ru.md](docs/hikka.ru.md) |
-| 🌿 **Стабильная и dev-ветки** — `.dev on` / `.dev off`, обновление `.update` с откатом | 💾 **Бэкапы** — база и модули одним архивом, автобэкап по расписанию |
-| 🔐 **Доступ по уровням** — `owner`, `sudo`, `support` и права на каждую команду | 🐧 **Работает везде** — Linux и VPS, Termux, Docker, Windows, macOS |
+| При входящем сообщении, с фильтрами по чату, отправителю, тексту или вложению | Ответить, переслать сообщение или отправить текст в выбранный чат |
+| Каждый день в заданное время и часовом поясе IANA | Отправить текст в выбранный чат |
+| Вручную из панели | Отправить текст в выбранный чат |
 
-## 🚀 Установка
+## Быстрый старт
 
-Linux, VPS, Termux и macOS:
+Понадобятся **Python 3.12+** и **Node.js 22.12+**. Клонируйте ветку `dev` и создайте виртуальное окружение:
 
-```bash
-git clone https://github.com/asykixd/uroboros "$HOME/uroboros"
-sh "$HOME/uroboros/install.sh"
+```shell
+git clone --branch dev https://github.com/asykixd/uroboros.git
+cd uroboros
+python -m venv .venv-v2
 ```
 
-Или через pip: `pip install uroboros-userbot`. Docker, служба systemd, автозапуск в Termux и Windows — в
-[документации по установке](docs/install.ru.md).
+Активируйте его (`source .venv-v2/bin/activate` в Linux/macOS, `.\.venv-v2\Scripts\Activate.ps1` в PowerShell), затем соберите и запустите панель:
 
-При первом запуске откройте в браузере одноразовую ссылку из `data/.service/login-url.txt` и введите
-`api_id` и `api_hash` с [my.telegram.org/apps](https://my.telegram.org/apps), номер, код и пароль 2FA — или
-отсканируйте QR-код. После входа панель выключается, а Uroboros сам создаёт inline-бота для кнопок через
-@BotFather. Вход в консоли — `--cli`.
-
-## ⌨️ Главные команды
-
-| Команда | Что делает |
-|---|---|
-| 📖 `.help [модуль]` | список модулей и справка |
-| 📥 `.dlm <ссылка \| owner/repo/модуль \| модуль>` | установить модуль; `.dlm owner/repo` — модули репозитория |
-| 🔃 `.uplm [модуль]` | обновить модули: сначала изменения и подтверждение |
-| 🗑 `.ulm <модуль>` | удалить модуль |
-| ⚙️ `.cfg [модуль]` | настройки модулей — кнопками |
-| 🆕 `.update` | обновить Uroboros: список изменений, установка, откат при ошибке |
-| 🌿 `.dev on \| off` | перейти на сборку из `dev` или вернуться на стабильную `master` |
-| 🔐 `.security` | доступ, права команд, защита от флуда и защита модулей |
-| 💾 `.backup`, ♻️ `.restore` | бэкап базы и модулей и восстановление |
-| ℹ️ `.info`, 📡 `.ping`, 📝 `.logs` | состояние бота |
-| 🩺 `.doctor` | что не загрузилось и почему, inline-бот, изменённые файлы, замороженные модули |
-| 📊 `.stats [модуль]` | вызовы и время команд, ошибки, срабатывания защиты от флуда с запуска |
-| 🌐 `.lang ru \| en` | язык интерфейса бота (по умолчанию русский) |
-
-Все команды с уровнями доступа — в [справочнике](docs/commands.ru.md).
-
-## 🧩 Пишем модуль
-
-```python
-# meta developer: @you
-# meta permissions: none
-# requires_uroboros: 1.0
-from uroboros import Module, command, utils
-
-
-class Notes(Module):
-    """Заметки"""
-
-    @command("save", emoji="💾")
-    async def save(self, message):
-        """<имя> <текст> — сохранить заметку"""
-        name, _, text = utils.get_args_raw(message).partition(" ")
-        self.set(name, text)
-        await utils.answer(
-            message,
-            utils.card(
-                "✅ <b>Заметка сохранена</b>",
-                [f"🏷 Имя: <code>{utils.escape_html(name)}</code>", f"📏 Длина: <code>{len(text)}</code>"],
-                hint=f"показать: <code>.note {utils.escape_html(name)}</code>",
-            ),
-        )
+```shell
+npm --prefix web ci
+npm --prefix web run build
+python -m pip install .
+python -m uroboros_v2 serve
 ```
 
-В модуле есть `self.client` (Telethon), своё хранилище `self.get`/`self.set`, настройки `self.config`,
-фильтры команд, вотчеры, фоновые задачи `@loop`, библиотеки, формы с кнопками `self.inline.form(...)` и
-хелперы в `utils`. Подробно — в [руководстве для авторов](docs/modules.ru.md), готовые модули —
-в [uroboros-modules](https://github.com/asykixd/uroboros-modules) (это и шаблон для своего репозитория).
+Откройте [http://127.0.0.1:8765](http://127.0.0.1:8765) и вставьте токен из `panel-token.txt`. Путь к этому файлу будет в терминале. В таком режиме можно сохранять и проверять правила без входа в Telegram.
 
-## 🛡 Безопасность
+## Подключение Telegram
 
-> [!WARNING]
-> Юзербот работает от имени вашего аккаунта. Спам, массовые рассылки и флуд запросами могут привести к бану —
-> сначала проверяйте на втором аккаунте.
+Остановите панель. Задайте переменные `UROBOROS_API_ID` и `UROBOROS_API_HASH` с реквизитами приложения из [my.telegram.org/apps](https://my.telegram.org/apps), затем выполните:
 
-Сторонние модули выполняются в одном процессе с ботом. Uroboros проверяет их код при установке, показывает
-права и изменения, закрепляет модули с GitHub на коммите и не даёт им трогать сессию и угонять аккаунт. Но это
-не песочница — ставьте модули, которым доверяете. Подробнее — в [docs/security.ru.md](docs/security.ru.md).
-
-## 🛠 Разработка
-
-Ветка `dev` — разработка (версии `X.Y.Z-dev`), `master` — стабильные версии.
-
-```bash
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev,docs]'
-.venv/bin/python -m pytest
-.venv/bin/mkdocs serve
+```shell
+uroboros-v2 login
+uroboros-v2 serve --telegram
 ```
 
-## 🙏 Благодарности
+Для входа по QR-коду используйте `uroboros-v2 login --qr`. Параметр `--data-dir ПУТЬ` перед подкомандой задаёт каталог сессии и базы v2. Его может открыть только один процесс одновременно, а база привязывается к первому подключённому аккаунту.
 
-API модулей и адаптер повторяют [Hikka](https://github.com/hikariatama/Hikka) (AGPL-3.0) — спасибо её авторам.
-Используются [Telethon](https://github.com/LonamiWebs/Telethon) и [aiogram](https://github.com/aiogram/aiogram).
+1. В панели нажмите **Новый сценарий** и выберите триггер.
+2. Добавьте действия и выберите чаты назначения. Пустое поле исходного чата подходит для всех входящих сообщений.
+3. Откройте **Пробный запуск**. Для входящих событий задайте тестовые данные или укажите ID реального чата и сообщения. Ничего не отправится.
+4. Опубликуйте черновик и проверьте результат в журнале. Для активных ручных и ежедневных правил кнопка **Запустить сейчас** ставит опубликованную версию в очередь.
 
-## 📄 Лицензия
+## Очередь и расписание
 
-AGPL-3.0, см. [LICENSE](LICENSE). Как помочь проекту — [CONTRIBUTING.md](CONTRIBUTING.md), уязвимости —
-[SECURITY.md](SECURITY.md).
+Публикация создаёт неизменяемую версию. Запуски в очереди сохраняют версию, на которой были созданы. Пауза отменяет шаги в очереди и не ставит новые; уже переданное Telegram действие отозвать нельзя. Очередь переживает перезапуск, а при `FloodWait` откладывает отправку. Если результат отправки неизвестен, в журнале отмечаются запуск и шаг, автоматической повторной отправки нет. Получение пропущенных обновлений зависит от Telethon; локальная очередь защищает события после записи в SQLite.
+
+Для ежедневного правила укажите местное время и часовой пояс IANA, например `Europe/Berlin`. Панель покажет ближайший запуск опубликованной версии. Планировщик работает в режиме `serve --telegram`: после простоя учитывается только последнее пропущенное срабатывание. Если с него прошло больше часа, в журнале появится пропуск. Уже поставленные в очередь действия сохраняются. При переводе часов несуществующее время пропускается, а повторяющееся срабатывает один раз — при первом наступлении.
+
+Если аккаунт уже подключён, **Запустить сейчас** можно и в режиме панели. Действия будут ждать в очереди до старта `serve --telegram`.
+
+## Обновление с первой беты
+
+Остановите первую бету, установите вторую и запустите её с тем же каталогом данных v2. Перед миграцией вторая бета сохранит снимок базы `uroboros.sqlite3.v1.bak`. Черновики, опубликованные версии, очередь и журнал сохранятся. Первая бета не сможет открыть обновлённую базу.
+
+## Разработка
+
+```shell
+python -m pip install -e ".[dev]"
+python -m pytest
+python -m ruff check .
+python -m ruff format --check .
+python -m build
+```
+
+Соберите панель до `python -m build`, чтобы wheel включал веб-интерфейс. Для запуска из готового wheel Node.js не нужен.
+
+В эту бету пока не входят триггеры по командам Telegram, Mini App, совместимость с модулями Uroboros 1 и Python SDK. Офлайн-тесты и установленный wheel проверены на Windows; работа с реальным Telegram и другие платформы ещё требуют проверки.

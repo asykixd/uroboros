@@ -2,17 +2,12 @@ name: Uroboros 2 CI
 
 on:
   push:
-    branches: [dev, master]
-    paths: ["v2/**", ".github/workflows/v2.yml"]
+    branches: [dev]
   pull_request:
-    paths: ["v2/**", ".github/workflows/v2.yml"]
+    branches: [dev]
 
 permissions:
   contents: read
-
-defaults:
-  run:
-    working-directory: v2
 
 jobs:
   test:
@@ -28,12 +23,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-          cache-dependency-path: v2/pyproject.toml
+          cache-dependency-path: pyproject.toml
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: v2/web/package-lock.json
+          cache-dependency-path: web/package-lock.json
       - run: npm --prefix web ci
       - run: npm --prefix web run build
       - name: Test and build in an isolated Python environment
