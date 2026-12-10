@@ -1,20 +1,44 @@
-# Uroboros 2
+<p align="center">
+  <img src="docs/assets/logo.svg" width="104" alt="">
+</p>
 
-[Русский](README.ru.md)
+<h1 align="center">Uroboros 2</h1>
 
-**Uroboros 2** is local automation for your Telegram account. Define when a rule runs, preview what it would do, and publish it from your browser. The run log explains skips, failures, and uncertain deliveries.
+<p align="center">
+  <strong>Local automation for Telegram</strong><br>
+  Build rules in your browser, preview what they will do, and see what actually ran.
+</p>
 
-**Current beta:** `2.0.0b2` on `dev`. It runs alongside Uroboros 1 with its own data directory and requires a separate Telegram sign-in.
+<p align="center">
+  <a href="https://github.com/asykixd/uroboros/actions/workflows/v2.yml"><img src="https://github.com/asykixd/uroboros/actions/workflows/v2.yml/badge.svg?branch=dev" alt="Uroboros 2 CI"></a>
+  <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/Telegram-Telethon_1.x-229ED9?style=flat-square&logo=telegram&logoColor=white" alt="Telegram via Telethon 1.x">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-0f766e?style=flat-square" alt="AGPL-3.0"></a>
+</p>
 
-| Run a rule | Actions |
+<p align="center">
+  <a href="#quick-start"><strong>Quick start</strong></a> ·
+  <a href="#connect-telegram"><strong>Connect Telegram</strong></a> ·
+  <a href="#development"><strong>Development</strong></a> ·
+  <a href="README.ru.md"><strong>Русский</strong></a>
+</p>
+
+<p align="center">
+  <a href="docs/assets/workflow.png"><img src="docs/assets/workflow.png" width="880" alt="Uroboros workflow editor previewing an automatic reply to a test message"></a><br>
+  <sub>The workflow editor and a dry run with sample data.</sub>
+</p>
+
+## What you can do
+
+| | |
 |---|---|
-| On an incoming message, with optional chat, sender, text, or attachment filters | Reply, forward, or send text to a selected chat |
-| Daily, at a local time in an IANA time zone | Send text to a selected chat |
-| Manually, from the panel | Send text to a selected chat |
+| **React to messages** — filter by chat, sender, text, or attachment; then reply, forward, or send text. | **Run on your schedule** — send messages daily in a chosen time zone or start a rule from the panel. |
+| **Try before you publish** — preview actions against a test event or a real incoming message without sending anything. | **Edit a draft independently** — the active rule keeps running on its published version until you publish the changes. |
+| **See what happened** — the journal records the step, attempts, and reason a run was skipped or failed. | **Keep your data local** — the Telegram session, rules, queue, and journal stay in your installation. |
 
 ## Quick start
 
-With **Python 3.12+** and **Node.js 22.12+**, clone the `dev` branch and create a virtual environment:
+You need **Python 3.12+** and **Node.js 22.12+**. Node.js builds the panel; it is not needed to run an installed wheel.
 
 ```shell
 git clone --branch dev https://github.com/asykixd/uroboros.git
@@ -22,46 +46,46 @@ cd uroboros
 python -m venv .venv-v2
 ```
 
-Activate it (`source .venv-v2/bin/activate` on Linux/macOS, `.\.venv-v2\Scripts\Activate.ps1` in PowerShell), then build and start the panel:
+Activate the environment with `source .venv-v2/bin/activate` on Linux/macOS or `.\.venv-v2\Scripts\Activate.ps1` in PowerShell. Then run:
 
 ```shell
 npm --prefix web ci
 npm --prefix web run build
 python -m pip install .
-python -m uroboros_v2 serve
+uroboros-v2 serve
 ```
 
-Open [http://127.0.0.1:8765](http://127.0.0.1:8765) and paste the token from the `panel-token.txt` path printed in the terminal. In this mode you can save and preview rules without signing in to Telegram.
+Open [127.0.0.1:8765](http://127.0.0.1:8765) and paste the token from `panel-token.txt`. The terminal prints the path to the file. The panel can save and preview rules before you connect Telegram. Its current interface is in Russian.
 
 ## Connect Telegram
 
-Stop the panel. Set `UROBOROS_API_ID` and `UROBOROS_API_HASH` using your app credentials from [my.telegram.org/apps](https://my.telegram.org/apps), then run:
+Stop the panel and set `UROBOROS_API_ID` and `UROBOROS_API_HASH` from [my.telegram.org/apps](https://my.telegram.org/apps). Sign in and start the panel with automation enabled:
 
 ```shell
 uroboros-v2 login
 uroboros-v2 serve --telegram
 ```
 
-Use `uroboros-v2 login --qr` to sign in by QR code. Pass `--data-dir PATH` before the subcommand if you want to choose where v2 keeps its session and database. One process can open that directory at a time, and the database is bound to the first account used.
+Use `uroboros-v2 login --qr` to sign in by QR code.
 
-The beta panel is in Russian.
+1. Select **Новый сценарий** (New workflow) and set the trigger, conditions, and actions.
+2. Open **Пробный запуск** (Preview) to see the actions the rule would take.
+3. Publish the rule and check the run journal. For a manual or daily rule, **Запустить сейчас** (Run now) queues the published version immediately.
 
-1. Select **Новый сценарий** (New workflow) and choose a trigger.
-2. Add actions with chat destinations from the connected account. An empty chat filter matches all incoming chats.
-3. Use **Пробный запуск** (Preview) to check the draft without sending anything. For an incoming-message rule, supply test data or choose a real message by its chat and message IDs.
-4. Publish the draft and use the run log to check the result. For active manual and daily rules, **Запустить сейчас** (Run now) queues the published version.
+## How runs work
 
-## Queue and schedules
+The SQLite queue survives a restart and delays sending when Telegram returns `FloodWait`. Pausing a rule cancels queued steps and prevents new runs; an action already sent to Telegram cannot be recalled. The journal flags uncertain deliveries for review rather than retrying them automatically.
 
-Publishing creates a new immutable version; queued runs keep the version that created them. Pausing cancels queued steps and prevents new ones from being queued. An action already sent to Telegram cannot be recalled by pausing. The queue survives a restart and backs off on `FloodWait`. If delivery cannot be determined, the journal shows the run and step as uncertain and the engine does not resend it automatically. Telegram catch-up is best effort; the local queue is durable after an event commits to SQLite.
+For daily rules, the panel shows the next run. After downtime, the scheduler considers only the most recent due run and skips it if it is more than an hour late. Work already in the queue is preserved. When the clock changes, a nonexistent local time is skipped and a repeated time runs once.
 
-For a daily rule, choose a local time and an IANA time zone, such as `Europe/Berlin`. The panel shows the next published occurrence. The scheduler runs with `serve --telegram`: after a downtime it considers only the most recent due occurrence. If it is more than one hour late, it records a skip in the journal. Already queued work is preserved. During daylight-saving changes, nonexistent local times are skipped and a repeated time runs once, at its first occurrence.
+<details>
+<summary>Data directory and upgrades</summary>
 
-If the Telegram account is already set up, **Run now** can queue a run from panel-only mode. The queued work waits until you start `serve --telegram`.
+Uroboros 2 uses one Telegram account per data directory. Pass `--data-dir PATH` before `login` or `serve` to choose another installation. The v2 session and database are separate from Uroboros 1.
 
-## Upgrade from beta 1
+The current version is `2.0.0b2`. To upgrade from `2.0.0b1`, stop it and start the new version with the same v2 data directory. The migration preserves rules, queued runs, and journal entries, and saves the previous database as `uroboros.sqlite3.v1.bak`.
 
-Stop beta 1, install beta 2, and start it with the same v2 data directory. Before upgrading the database, beta 2 saves a snapshot next to it (`uroboros.sqlite3.v1.bak`). Drafts, published versions, queued jobs, and run and step history are migrated. Beta 1 cannot open the upgraded database.
+</details>
 
 ## Development
 
@@ -70,9 +94,8 @@ python -m pip install -e ".[dev]"
 python -m pytest
 python -m ruff check .
 python -m ruff format --check .
-python -m build
 ```
 
-Build the panel before running `python -m build` so the wheel includes the static files. Running from the wheel does not require Node.js.
+Run `python -m build` after building the web panel to package a wheel with the bundled UI.
 
-Telegram command triggers, Mini App, Uroboros 1 module compatibility, and the Python SDK are out of scope for this beta. The offline suite and installed wheel have been tested on Windows; live Telegram and the broader platform matrix have not been verified.
+[Report a bug or suggest a feature](https://github.com/asykixd/uroboros/issues/new/choose) · [Security](SECURITY.md) · [License](LICENSE)
