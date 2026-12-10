@@ -1,0 +1,3 @@
+include README.ru.md
+include web/index.html web/*.json web/*.ts
+graft web/src
