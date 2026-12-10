@@ -6,7 +6,7 @@ from telethon.sessions import StringSession
 from uroboros.client import UroborosClient
 from uroboros.database import Database
 from uroboros.loader import Loader
-from uroboros.ratelimit import current_module
+from uroboros.ratelimit import current_module, module_context
 
 SRC = """
 from telethon import events
@@ -73,6 +73,8 @@ def test_direct_handler_runs_in_its_registration_and_stops_on_unload(tmp_path):
         assert not await builder.filter(object())
         await wrapped(object())
         assert observed == [("filter", module), ("callback", module)]
+        with module_context(module):
+            client.add_event_handler(callback, event)
         assert client.list_event_handlers() == []
         with_db.close()
 

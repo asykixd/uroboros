@@ -22,6 +22,11 @@ is full access to your account: never share it.
 | `UROBOROS_BOT_TOKEN` | your own inline bot instead of an auto-created one |
 | `UROBOROS_WEB_ORIGIN`, `UROBOROS_DASHBOARD_ORIGIN` | HTTPS origin for the respective panel when served through a TLS proxy, for example `https://bot.example.org` |
 
+Keep the backend on loopback. For a TLS proxy, configure a distinct HTTPS origin per panel and forward requests at `/`
+to the corresponding local port. Forward the browser's `Origin` header unchanged, and keep request bodies and cookies
+out of proxy logs. Open the private link in a browser within ten minutes; the key is removed from the URL before
+exchange and can only be used once.
+
 ## Isolated extensions
 
 On a host with Docker configured for Linux containers, build the worker from the same Uroboros release that you run.
@@ -62,6 +67,8 @@ reinstalled and the bot restarts into it; a notice with the reason arrives in Sa
 `data/.service/`. A transient Telegram connection failure pauses the trial. On rollback Uroboros restores
 the pre-migration database with the previous release and its saved dependency wheels. Before updating,
 Uroboros builds those wheels from the installed package files. The rollback uses the local copies offline.
+Git updates record the trial before changing the checked-out revision. If an interrupted pip installation prevents
+Uroboros from importing, reinstall the previous version in a fresh environment before pointing it at the data directory.
 
 - `.update channel beta`: every commit on the bot's branch (default); `master` is stable, `dev` is development;
 - `.update channel stable`: releases (tags) only;
@@ -111,7 +118,8 @@ and compares permissions with the named installed module. Both commands leave ex
 The restore preview lists affected settings and files and prints the archive SHA-256. With Uroboros stopped,
 add `--apply --sha256 <reviewed hash>` to apply that archive. The previous state is saved as an encrypted
 backup at `data/.service/restore-previous.urb`. Keep `data/.service/state.key` private and retain it for
-local backups. In Telegram, reply to the archive with `.restore` to preview and `.restore -f` to apply.
+local backups. In Telegram, reply to the archive with `.restore` to preview, then use the displayed
+`.restore -f <code>` in the same chat as a reply to the same archive. The code expires after five minutes.
 
 ## Linux and VPS
 
@@ -161,8 +169,9 @@ journalctl --user -u uroboros -f
 sudo loginctl enable-linger $USER
 ```
 
-The last command keeps the service running when you're logged out. `.restart` and `.update` restart the process in
-place; systemd is fine with that.
+The last command keeps the service running when you're logged out. The unit disables privilege escalation and uses a
+private `0077` umask. `.restart` and `.update` restart the process in place. For `.update`, the service account needs
+write access to the checkout, virtualenv and data directory.
 
 ## Termux (Android)
 
@@ -184,11 +193,14 @@ Termux:Boot starts the bot without a terminal, so log in manually first.
 
 ## Docker
 
-On Linux, create a private data directory owned by UID/GID 10001 from the checkout before starting Compose
-for the first time, for example with `sudo install -d -m 700 -o 10001 -g 10001 ./data`.
-
 ```bash
 git clone https://github.com/asykixd/uroboros && cd uroboros
+```
+
+On Linux, create a private data directory before starting Compose, for example with
+`sudo install -d -m 700 -o 10001 -g 10001 ./data` in the checkout.
+
+```bash
 docker compose up -d
 docker compose logs -f
 ```
@@ -199,16 +211,17 @@ dedicated data directory. For a bind mount owned by the intended host account, s
 and transfer ownership of its data directory to the configured UID/GID. For the default `./data` directory,
 run `sudo chown -R 10001:10001 ./data` and `sudo chmod 700 ./data` from the Compose directory.
 
-Open the link from `./data/.service/login-url.txt`. Compose exposes the login panel on `127.0.0.1:8080`. Update
-with `git pull && docker compose up -d --build`.
+Read the link in a private terminal with `docker compose exec -T uroboros cat /data/.service/login-url.txt`,
+or open `./data/.service/login-url.txt` directly if your host account owns the directory. Compose exposes the login
+panel on `127.0.0.1:8080`. Update with `git pull && docker compose up -d --build`.
 
 **Prebuilt image.** Every release is published to GHCR for amd64 and arm64 as `ghcr.io/asykixd/uroboros:X.Y.Z`
-and `:latest`, so you don't need the source:
+and `:latest`. Prepare the bind-mounted `data` directory as above before starting the container:
 
 ```bash
-docker run -d --name uroboros --restart unless-stopped \
+docker run -d --name uroboros --restart unless-stopped --cap-drop=ALL --security-opt=no-new-privileges \
   -v "$PWD/data:/data" -p 127.0.0.1:8080:8080 ghcr.io/asykixd/uroboros:latest
-docker logs -f uroboros
+docker exec uroboros cat /data/.service/login-url.txt
 ```
 
 Update: `docker pull ghcr.io/asykixd/uroboros:latest`, then `docker rm -f uroboros` and the same `docker run`. Pass
@@ -216,9 +229,11 @@ Update: `docker pull ghcr.io/asykixd/uroboros:latest`, then `docker rm -f urobor
 
 ## Windows
 
-Use a private `UROBOROS_DATA` directory under the account that runs Uroboros. In the folder's **Properties →
-Security → Advanced** window, review inherited access and grant the runtime account access to this folder,
-subfolders and files. Keep administrative recovery access as required by your system.
+Use a private `UROBOROS_DATA` directory on NTFS. Before first launch, open **Properties → Security → Advanced**
+and remove inherited entries that grant unrelated accounts access. Keep the runtime account, `SYSTEM`, and any
+required administrative recovery entries. Grant the runtime account Modify access for this folder, subfolders and
+files: atomic replacement of `config.json` and one-time links uses newly created files that inherit the directory's
+ACL. On an existing installation, also check the ACLs of the existing files.
 
 1. Install [Python 3.10+](https://www.python.org/downloads/) (check "Add python.exe to PATH") and
    [Git](https://git-scm.com/download/win).

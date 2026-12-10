@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import urllib.request
@@ -265,61 +264,90 @@ async def _read_verdict(process: asyncio.subprocess.Process) -> tuple[str, str]:
 async def _container(path: Path, entry: Input, image: str, docker: list[str]) -> tuple[str, str]:
     name = f"uroboros-compat-{uuid.uuid4().hex}"
     with path.open("rb") as source:
-        if hashlib.sha256(_bounded_read(source, MAX_SOURCE)).hexdigest() != entry.sha256:
-            raise ValueError(f"Snapshot digest mismatch for {path.name}")
-        source.seek(0)
-        process = await asyncio.create_subprocess_exec(
-            *docker,
-            "run",
-            "--name",
-            name,
-            "--pull",
-            "never",
-            "--init",
-            "--interactive",
-            "--network",
-            "none",
-            "--read-only",
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges",
-            "--user",
-            "65534:65534",
-            "--pids-limit",
-            "48",
-            "--memory",
-            "256m",
-            "--memory-swap",
-            "256m",
-            "--cpus",
-            "1",
-            "--log-driver",
-            "none",
-            "--tmpfs",
-            "/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
-            image,
-            "_worker",
-            stdin=source,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        payload = _bounded_read(source, MAX_SOURCE)
+    if hashlib.sha256(payload).hexdigest() != entry.sha256:
+        raise ValueError(f"Snapshot digest mismatch for {path.name}")
+    env = {key: os.environ[key] for key in ("PATH", "TMPDIR") if key in os.environ}
+    process = None
+    with tempfile.TemporaryFile() as verified_source:
+        verified_source.write(payload)
+        verified_source.seek(0)
         try:
+            process = await asyncio.create_subprocess_exec(
+                *docker,
+                "run",
+                "--name",
+                name,
+                "--pull",
+                "never",
+                "--init",
+                "--interactive",
+                "--network",
+                "none",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--user",
+                "65534:65534",
+                "--pids-limit",
+                "48",
+                "--memory",
+                "256m",
+                "--memory-swap",
+                "256m",
+                "--cpus",
+                "1",
+                "--log-driver",
+                "none",
+                "--tmpfs",
+                "/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
+                image,
+                "_worker",
+                stdin=verified_source,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+            )
             return await asyncio.wait_for(_read_verdict(process), CONTAINER_TIMEOUT)
         except asyncio.TimeoutError:
             return FAIL, "worker exceeded wall-clock limit"
         finally:
-            if process.returncode is None:
+            if process is not None and process.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
-                await process.communicate()
-            subprocess.run(
-                [*docker, "rm", "-fv", name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                check=False,
-            )
+            try:
+                # The Docker CLI may exit before the container itself has stopped.
+                cleanup = await asyncio.create_subprocess_exec(
+                    *docker,
+                    "rm",
+                    "-fv",
+                    name,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env=env,
+                )
+                try:
+                    removed = await asyncio.wait_for(cleanup.wait(), 10)
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        cleanup.kill()
+                    await cleanup.wait()
+                    raise RuntimeError("Docker did not finish removing the compatibility worker") from None
+                if removed and process is not None:
+                    raise RuntimeError(f"Docker could not remove the compatibility worker (exit {removed})")
+            finally:
+                if process is not None:
+                    await asyncio.wait_for(_reap(process), 5)
+
+
+async def _reap(process: asyncio.subprocess.Process) -> None:
+    assert process.stdout is not None
+    while await process.stdout.read(8192):
+        pass
+    await process.wait()
 
 
 async def run(directory: Path, output: Path, image: str) -> None:

@@ -129,6 +129,7 @@ def test_prepare_uses_approved_lock_and_an_empty_build_context(tmp_path, monkeyp
             dockerfile = (path / "Dockerfile").read_text("ascii")
             assert "RUN --network=none python" in dockerfile
             assert "--only-binary=:all: --require-hashes" in dockerfile
+            assert dockerfile.count("--no-deps") == 2
 
     monkeypatch.setattr(worker_deps.subprocess, "run", run)
     worker_deps.prepare(plan)
@@ -156,14 +157,37 @@ def test_isolated_lifecycle_failure_does_not_commit_state(tmp_path, child):
     asyncio.run(scenario())
 
 
+def test_failed_worker_command_does_not_commit_its_state(tmp_path, child):
+    async def scenario():
+        db = Database(":memory:")
+        loader = Loader(None, db, tmp_path / "modules")
+        source = DEMO.replace(
+            "        await message.reply",
+            "        if message.raw_text.endswith('fail'):\n            raise RuntimeError('failed')\n"
+            "        await message.reply",
+        )
+        try:
+            await loader.install(source, "file:worker_demo.py")
+            command = loader.get_command("isolated_count")
+            with pytest.raises(LoadError, match="RuntimeError"):
+                await command.func(FakeMessage(".isolated_count fail"))
+            message = FakeMessage(".isolated_count")
+            await command.func(message)
+            assert message.edits[0].startswith("&lt;b&gt;1&lt;/b&gt;")
+        finally:
+            await loader.unload_all()
+            db.close()
+
+    asyncio.run(scenario())
+
+
 def test_worker_launch_drops_host_access_and_removes_the_container(monkeypatch):
     commands = []
 
     class Process:
         returncode = 0
 
-        async def communicate(self):
-            return b"", b""
+        stdin = stdout = None
 
         async def wait(self):
             return 0
@@ -171,6 +195,7 @@ def test_worker_launch_drops_host_access_and_removes_the_container(monkeypatch):
     async def execute(*args, **kwargs):
         commands.append(args)
         assert "UROBOROS_BOT_TOKEN" not in kwargs["env"]
+        assert Path(args[2]).is_dir()
         return Process()
 
     monkeypatch.setenv("UROBOROS_BOT_TOKEN", "not-for-docker")
@@ -186,6 +211,46 @@ def test_worker_launch_drops_host_access_and_removes_the_container(monkeypatch):
     assert run[run.index("--user") + 1] == "65534:65534"
     assert "--mount" not in run and "-v" not in run
     assert remove[-3:-1] == ("rm", "-fv") and remove[-1] == run[run.index("--name") + 1]
+
+
+def test_closing_worker_finishes_in_flight_request():
+    async def scenario():
+        reading = asyncio.Event()
+
+        class Output(asyncio.StreamReader):
+            async def readline(self):
+                reading.set()
+                return await super().readline()
+
+        class Input:
+            def write(self, data):
+                pass
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+
+        class Process:
+            returncode = None
+            stdin, stdout = Input(), Output()
+
+            def kill(self):
+                self.returncode = -9
+                asyncio.get_running_loop().call_soon(self.stdout.feed_eof)
+
+            async def wait(self):
+                return self.returncode
+
+        worker = worker_runtime.Worker(Process(), [], "test")
+        request = asyncio.create_task(worker.request("command"))
+        await reading.wait()
+        await worker.close()
+        with pytest.raises(LoadError, match="ошибки протокола"):
+            await request
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.skipif(os.environ.get("UROBOROS_TEST_DOCKER") != "1", reason="requires a local worker image")

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import socket
 from ipaddress import ip_address
+from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
@@ -12,10 +14,27 @@ from aiohttp.helpers import is_ip_address
 
 from .errors import LoadError
 
+if TYPE_CHECKING:
+    from typing_extensions import Buffer
+
 MAX_SIZE = 2 * 1024 * 1024
 TIMEOUT = 30
 REDIRECT_LIMIT = 4
 _slots = asyncio.Semaphore(4)
+
+
+class BoundedFile(io.BytesIO):
+    """Limit the bytes received even if the attachment has no advertised size."""
+
+    def __init__(self, limit: int, error: LoadError):
+        super().__init__()
+        self._limit = limit
+        self._error = error
+
+    def write(self, data: Buffer, /) -> int:
+        if self.tell() + memoryview(data).nbytes > self._limit:
+            raise self._error
+        return super().write(data)
 
 
 def _public(host: str) -> bool:

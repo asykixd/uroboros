@@ -22,6 +22,7 @@ import sys
 import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
@@ -91,15 +92,19 @@ def _git_output(*args: str) -> str:
     return result.stdout.decode(errors="replace").strip()
 
 
+def _git_identity(branch: str, head: str) -> str | None:
+    if branch and branch != "HEAD" and updater.SHA_RE.fullmatch(head):
+        return f"{updater.REPO_DIR.resolve()}:{branch}:{head}"
+    return None
+
+
 def _identity(kind: str) -> str | None:
     if kind == "git" and updater.is_git_checkout():
-        official = updater.GITHUB_REPO
-        remotes = {f"https://github.com/{official}", f"git@github.com:{official}", f"ssh://git@github.com/{official}"}
-        remote = _git_output("remote", "get-url", "origin").rstrip("/").removesuffix(".git")
-        head = _git_output("rev-parse", "--verify", "HEAD")
-        branch = _git_output("rev-parse", "--abbrev-ref", "HEAD")
-        if remote in remotes and updater.SHA_RE.fullmatch(head) and branch:
-            return f"{updater.REPO_DIR.resolve()}:{branch}:{head}"
+        remote = _git_output("remote", "get-url", "origin")
+        if updater.official_git_remote(remote):
+            head = _git_output("rev-parse", "--verify", "HEAD")
+            branch = _git_output("rev-parse", "--abbrev-ref", "HEAD")
+            return _git_identity(branch, head)
     if kind == "pip" and not updater.is_git_checkout():
         spec = updater.official_installation()
         if spec:
@@ -124,9 +129,33 @@ def arm(data_dir: Path, rollback: updater.Rollback, previous: str, target: str) 
     installation = _identity(rollback.kind)
     if installation is None:
         raise ValueError("Current installation has no official source")
-    rollback_steps(data_dir, rollback)
+    _arm(data_dir, Pending(rollback, previous, target, installation=installation))
+
+
+def prepare_git_install(
+    data_dir: Path, rollback: updater.Rollback, previous: str, target: str, *, branch: str, commit: str
+) -> None:
+    """Arrange immediate rollback if the destination checkout starts before arm()."""
+    source = _git_identity(rollback.branch or branch, rollback.ref)
+    destination = _git_identity(branch, commit)
+    if (
+        rollback.kind != "git"
+        or source is None
+        or destination is None
+        or source == destination
+        or _identity("git") != source
+    ):
+        raise ValueError("Git checkout no longer matches the planned installation")
+    if _read(data_dir) is not None:
+        raise ValueError("A previous update is still being checked")
+    # Existing startup logic rolls back without loading modules once the trial budget is exhausted.
+    _arm(data_dir, Pending(rollback, previous, target, attempts=MAX_ATTEMPTS, installation=destination))
+
+
+def _arm(data_dir: Path, pending: Pending) -> None:
+    rollback_steps(data_dir, pending.rollback)
     _snapshot_path(data_dir).unlink(missing_ok=True)
-    _save(data_dir, Pending(rollback, previous, target, installation=installation))
+    _save(data_dir, pending)
 
 
 def _read(data_dir: Path) -> Pending | None:
@@ -232,13 +261,11 @@ def defer(data_dir: Path, pending: Pending) -> None:
 
 def confirm(data_dir: Path, *, healthy: bool) -> None:
     """The bot is ready: the new version is kept. ``healthy=False`` during a trial raises ``UnhealthyError``."""
-    if not is_pending(data_dir):
-        return
-    if not healthy:
-        raise UnhealthyError("Ядро не прошло проверку готовности команд")
     pending = _read(data_dir)
     if pending is None:
         return
+    if not healthy:
+        raise UnhealthyError("Ядро не прошло проверку готовности команд")
     _marker(data_dir).unlink(missing_ok=True)
     _snapshot_path(data_dir).unlink(missing_ok=True)
     _discard_wheel(data_dir, pending.rollback)
@@ -256,9 +283,9 @@ def rollback_steps(data_dir: Path, rollback: updater.Rollback) -> list[tuple[str
         if rollback.branch:
             if _git_output("rev-parse", "--verify", f"refs/heads/{rollback.branch}") != rollback.ref:
                 raise ValueError("The previous branch no longer points to the recorded commit")
-            return [("git", "-C", repo, "switch", "--no-guess", rollback.branch), *dependencies]
-        return [("git", "-C", repo, "reset", "--keep", rollback.ref), *dependencies]
-    return [updater.wheel_install_step(updater.rollback_wheel(data_dir, rollback)), *dependencies]
+            return [*dependencies, ("git", "-C", repo, "switch", "--no-guess", rollback.branch)]
+        return [*dependencies, ("git", "-C", repo, "reset", "--keep", rollback.ref)]
+    return [*dependencies, updater.wheel_install_step(updater.rollback_wheel(data_dir, rollback))]
 
 
 def _discard_wheel(data_dir: Path, target: updater.Rollback) -> None:
@@ -272,18 +299,39 @@ def _discard_wheel(data_dir: Path, target: updater.Rollback) -> None:
             path.parent.rmdir()
 
 
-def _run(step: tuple[str, ...]) -> tuple[int, str]:
+async def _run_step(step: tuple[str, ...]) -> tuple[int, str]:
     try:
-        return asyncio.run(
-            processes.run(
-                step,
-                timeout=STEP_TIMEOUT,
-                limit=1024 * 1024,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            )
+        return await processes.run(
+            step,
+            timeout=STEP_TIMEOUT,
+            limit=1024 * 1024,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         )
     except OSError as e:
         return 1, str(e)
+
+
+def _run(step: tuple[str, ...]) -> tuple[int, str]:
+    return asyncio.run(_run_step(step))
+
+
+async def undo_install(data_dir: Path, target: updater.Rollback) -> tuple[bool, str]:
+    """Undo an installation in the running process when arming its trial failed."""
+    try:
+        if _identity(target.kind) is None:
+            raise ValueError("Current installation has no official source")
+        for step in rollback_steps(data_dir, target):
+            code, output = await _run_step(step)
+            if code != 0:
+                return False, output
+        if target.kind == "pip":
+            updater.restore_pip_origin(target.ref)
+        with suppress(OSError):
+            _marker(data_dir).unlink(missing_ok=True)
+        _discard_wheel(data_dir, target)
+    except (OSError, ValueError, PackageNotFoundError) as error:
+        return False, str(error)
+    return True, ""
 
 
 def rollback(data_dir: Path, pending: Pending, reason: str) -> bool:
@@ -294,22 +342,22 @@ def rollback(data_dir: Path, pending: Pending, reason: str) -> bool:
     log.error("Новая версия (%s) не запустилась: %s. Откатываю на %s", pending.target, reason, pending.previous)
     code, output = 0, ""
     try:
-        snapshot = None
+        steps = rollback_steps(data_dir, pending.rollback)
+        # Restore the previous release's prerequisites before putting its code back.
         if _snapshot_path(data_dir).exists():
             snapshot = json.loads(_read_snapshot(data_dir, pending))
-        for step in rollback_steps(data_dir, pending.rollback):
-            code, output = _run(step)
-            if code != 0:
-                break
-        if code == 0 and pending.rollback.kind == "pip":
-            updater.restore_pip_origin(pending.rollback.ref)
-        if code == 0 and snapshot is not None:
             db = Database(data_dir / "uroboros.db")
             try:
                 db.replace_all(snapshot)
             finally:
                 db.close()
-    except (OSError, ValueError, sqlite3.Error, InvalidTag, UnhealthyError) as error:
+        for step in steps:
+            code, output = _run(step)
+            if code != 0:
+                break
+        if code == 0 and pending.rollback.kind == "pip":
+            updater.restore_pip_origin(pending.rollback.ref)
+    except (OSError, ValueError, sqlite3.Error, InvalidTag, UnhealthyError, PackageNotFoundError) as error:
         code, output = 1, str(error)
     ok = code == 0
     if ok:

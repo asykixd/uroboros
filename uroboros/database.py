@@ -26,23 +26,27 @@ class Database:
             if readonly
             else sqlite3.connect(str(path))
         )
-        if not readonly:
-            self._conn.execute(
-                "CREATE TABLE IF NOT EXISTS kv ("
-                " owner TEXT NOT NULL,"
-                " key TEXT NOT NULL,"
-                " value TEXT NOT NULL,"
-                " PRIMARY KEY (owner, key))"
-            )
-            self._conn.commit()
+        try:
+            if not readonly:
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS kv ("
+                    " owner TEXT NOT NULL,"
+                    " key TEXT NOT NULL,"
+                    " value TEXT NOT NULL,"
+                    " PRIMARY KEY (owner, key))"
+                )
+                self._conn.commit()
+            self._cache: dict[tuple[str, str], Any] = {
+                (owner, key): json.loads(value)
+                for owner, key, value in self._conn.execute("SELECT owner, key, value FROM kv")
+            }
+        except BaseException:
+            self._conn.close()
+            raise
         # Guard: функция(действие, владелец, ключ), которая не даёт сторонним модулям трогать системные настройки.
         self._check: Callable[[str, str, str | None], None] | None = None
         self._frozen = False
         self._transaction = False
-        self._cache: dict[tuple[str, str], Any] = {
-            (owner, key): json.loads(value)
-            for owner, key, value in self._conn.execute("SELECT owner, key, value FROM kv")
-        }
 
     def get(self, owner: str, key: str, default: Any = None) -> Any:
         if self._check is not None and owner.startswith(SYSTEM_PREFIX):

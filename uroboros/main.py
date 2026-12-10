@@ -186,7 +186,11 @@ def _full_backup(args: argparse.Namespace, data_dir: Path) -> None:
         else:
             with args.restore_full_backup.open("rb") as file:
                 data = file.read(backup.MAX_FULL_ARCHIVE + 1)
-            backup.restore(data, db, modules_dir, full=True)
+            archive = backup.parse(data, authenticate_at=data_dir)
+            if not archive.authenticated:
+                raise backup.BackupError("Полный бэкап не подтверждён ключом этой установки")
+            backup.save_previous(db, modules_dir)
+            backup.apply(archive.dump, archive.modules, db, modules_dir)
             print("Полный бэкап восстановлен")
     finally:
         db.close()
@@ -221,9 +225,14 @@ async def run(args: argparse.Namespace) -> None:
         config, client = await connect(args)
     except (ConnectionError, asyncio.TimeoutError) as error:
         raise healthcheck.TelegramUnavailable("Telegram временно недоступен") from error
-    db = Database(config.db_path)
     try:
         async with contextlib.AsyncExitStack() as cleanup:
+            try:
+                db = Database(config.db_path)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await client.disconnect()
+                raise
             cleanup.callback(db.close)
             cleanup.callback(guard.activate, None)
             cleanup.push_async_callback(client.disconnect)

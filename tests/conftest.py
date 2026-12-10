@@ -11,6 +11,7 @@ class FakeMessage:
     """Своё исходящее сообщение: utils.answer его редактирует."""
 
     out = True
+    chat_id = 1
 
     def __init__(self, text=""):
         self.raw_text = text

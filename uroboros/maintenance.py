@@ -6,7 +6,7 @@ import argparse
 import hashlib
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from . import artifacts, backup, download, github, logs, migrations, scan, service_state
 from .database import LOADER_OWNER, MAIN_OWNER, Database
 from .errors import LoadError
-from .extension_source import parse_meta, parse_requires, parse_requires_modules, source_hash
+from .extension_source import check_requires, parse_meta, parse_requires, parse_requires_modules, source_hash
 from .lock import InstanceLock
 
 COMMANDS = {"doctor", "modules", "backup"}
@@ -41,7 +41,8 @@ def doctor(data_dir: Path) -> dict[str, Any]:
     if path.is_file():
         try:
             with closing(_read_database(path)) as conn:
-                checks = conn.execute("PRAGMA quick_check")
+                conn.execute("BEGIN")
+                checks = conn.execute("PRAGMA integrity_check(1)")
                 if checks.fetchone() != ("ok",) or checks.fetchone() is not None:
                     raise ValueError("SQLite check failed")
                 schema = _setting(conn, MAIN_OWNER, migrations.SCHEMA_KEY, 0)
@@ -49,10 +50,13 @@ def doctor(data_dir: Path) -> dict[str, Any]:
                     raise ValueError("Invalid schema version")
                 result.update(database="ok", schema=schema)
                 for name, key in (("manual", "last_manual"), ("automatic", "last_auto")):
-                    stamp = _setting(conn, "Backup", key)
+                    try:
+                        stamp = _setting(conn, "Backup", key)
+                    except (ValueError, RecursionError):
+                        continue
                     if type(stamp) in (int, float) and 0 < stamp < 2**53:
                         result[f"last_{name}_backup"] = stamp
-        except (OSError, sqlite3.Error, ValueError):
+        except (OSError, sqlite3.Error, ValueError, RecursionError):
             result["database"] = "unreadable"
     return result
 
@@ -68,21 +72,32 @@ def _source(path: Path) -> str:
 def _origin(value: str) -> str:
     if value.startswith("file:"):
         return "file:" + Path(value[5:]).name
-    url = urlsplit(value)
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return "unknown"
     if url.scheme == "https" and url.hostname:
         return f"https://{url.hostname}{url.path}"
     return "unknown"
 
 
 def _describe(source: str) -> dict[str, Any]:
+    try:
+        compile(source, "<module>", "exec")
+    except SyntaxError:
+        raise LoadError("Некорректный синтаксис исходника расширения") from None
+    check_requires(source)
     report = scan.scan(source)
+    meta = parse_meta(source)
+    capability = meta.get("broker", "")
     return {
         "sha256": source_hash(source),
         "packages": parse_requires(source),
         "modules": [_origin(url) for url in parse_requires_modules(source)],
         "declared_permissions": None if report.declared is None else sorted(report.declared),
         "observed_permissions": sorted(report.uses),
-        "broker": parse_meta(source).get("broker") == "reply",
+        "broker": capability == "reply",
+        "requests_isolation": meta.get("runtime") == "isolated",
         "scan_requires_confirmation": bool(report.dangerous),
     }
 
@@ -91,11 +106,26 @@ def modules(data_dir: Path, path: Path | None = None, against: str | None = None
     directory = data_dir / "modules"
     db_path = data_dir / "uroboros.db"
     installed, hashes, pins = {}, {}, {}
+    trusted = {}
     if db_path.is_file():
         with closing(_read_database(db_path)) as conn:
-            installed = _setting(conn, LOADER_OWNER, "installed", {})
-            hashes = _setting(conn, LOADER_OWNER, "hashes", {})
-            pins = _setting(conn, LOADER_OWNER, "pins", {})
+            conn.execute("BEGIN")
+            try:
+                installed = _setting(conn, LOADER_OWNER, "installed", {})
+                hashes = _setting(conn, LOADER_OWNER, "hashes", {})
+                pins = _setting(conn, LOADER_OWNER, "pins", {})
+                trusted = _setting(conn, LOADER_OWNER, "trusted", {})
+            except (ValueError, RecursionError):
+                raise LoadError("Некорректные метаданные установленных расширений") from None
+        for values in (installed, hashes, pins):
+            if not isinstance(values, dict) or not all(
+                artifacts.valid_stem(stem) and isinstance(value, str) for stem, value in values.items()
+            ):
+                raise LoadError("Некорректные метаданные установленных расширений")
+        if isinstance(trusted, list):
+            trusted = {stem: hashes[stem] for stem in trusted if isinstance(stem, str) and stem in hashes}
+        elif not isinstance(trusted, dict):
+            trusted = {}
     if path is not None:
         plan = _describe(_source(path))
         old = hashes.get(against) if against else None
@@ -103,9 +133,8 @@ def modules(data_dir: Path, path: Path | None = None, against: str | None = None
             raise LoadError("Указанный модуль не установлен")
         permissions = None
         if against is not None:
-            previous = artifacts.source_path(directory, against)
-            if previous.is_file():
-                source = _source(previous)
+            with suppress(OSError, LoadError, RecursionError):
+                source = _source(artifacts.source_path(directory, against))
                 if source_hash(source) == old:
                     permissions = _describe(source)
         scopes = None
@@ -117,28 +146,50 @@ def modules(data_dir: Path, path: Path | None = None, against: str | None = None
             source=f"file:{path.name}",
             previous_sha256=old,
             permissions_delta=scopes,
+            declared_permissions_changed=None
+            if permissions is None
+            else plan["declared_permissions"] != permissions["declared_permissions"],
             broker_changed=None if permissions is None else plan["broker"] != permissions["broker"],
+            isolation_changed=None
+            if permissions is None
+            else plan["requests_isolation"] != permissions["requests_isolation"],
+            trust_requires_approval=old is not None and trusted.get(against) == old and old != plan["sha256"],
             requires_approval=old != plan["sha256"],
             commit_pin=None,
             publisher="unverified",
         )
         return plan, True
     records = []
-    for stem, origin in sorted(installed.items()):
-        target = artifacts.source_path(directory, stem)
+    directory = artifacts.source_directory(directory)
+    local = set()
+    with suppress(FileNotFoundError):
+        local = {target.stem for target in directory.iterdir() if target.suffix == ".py"}
+    for stem in sorted(installed.keys() | local):
+        origin = installed.get(stem)
+        approved = hashes.get(stem)
         record: dict[str, Any] = {
             "module": stem,
-            "source": _origin(origin),
-            "approved_sha256": hashes.get(stem),
+            "source": _origin(origin) if origin is not None else f"file:{stem}.py",
+            "approved_sha256": approved,
             "commit_pin": github.commit_link(pins[stem]) if stem in pins else None,
             "publisher": "unverified",
             "sha256_matches": False,
+            "trusted_hash": approved is not None and trusted.get(stem) == approved,
         }
-        if target.is_file():
-            source = _source(target)
-            record.update(_describe(source), sha256_matches=record["approved_sha256"] == source_hash(source))
+        try:
+            source = _source(artifacts.source_path(directory, stem))
+            digest = source_hash(source)
+            record.update(sha256=digest, sha256_matches=approved == digest)
+            record.update(_describe(source))
+            record["status"] = "ok" if record["sha256_matches"] else "not_approved"
+        except FileNotFoundError:
+            record["status"] = "missing"
+        except (OSError, LoadError, RecursionError):
+            record["status"] = "unreadable"
+        if origin is None:
+            record["status"] = "unregistered"
         records.append(record)
-    return records, all(record["sha256_matches"] for record in records)
+    return records, all(record["status"] == "ok" for record in records)
 
 
 def _backup_operation(args: argparse.Namespace, data_dir: Path) -> dict[str, Any]:

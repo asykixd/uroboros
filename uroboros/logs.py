@@ -66,14 +66,23 @@ def parse_level(name: str) -> int | None:
     return level if isinstance(level, int) else None
 
 
-def log_files() -> list[Path]:
-    """Файлы логов от старых к новым (с учётом ротации)."""
+def _log_handler() -> _LogHandler | None:
     for handler in logging.getLogger().handlers:
         if isinstance(handler, _LogHandler):
-            path = Path(handler.baseFilename)
-            backups = [path.with_name(f"{path.name}.{i}") for i in range(handler.backupCount, 0, -1)]
-            return [p for p in (*backups, path) if p.is_file()]
-    return []
+            return handler
+    return None
+
+
+def _log_files(handler: _LogHandler) -> list[Path]:
+    path = Path(handler.baseFilename)
+    backups = [path.with_name(f"{path.name}.{i}") for i in range(handler.backupCount, 0, -1)]
+    return [p for p in (*backups, path) if p.is_file()]
+
+
+def log_files() -> list[Path]:
+    """Файлы логов от старых к новым (с учётом ротации)."""
+    handler = _log_handler()
+    return _log_files(handler) if handler is not None else []
 
 
 def filter_records(text: str, min_level: int) -> list[str]:
@@ -102,11 +111,22 @@ def read(min_level: int = logging.NOTSET) -> list[str]:
 
 def tail(limit: int) -> list[str] | None:
     """Read the dashboard's latest lines within a shared byte budget across rotations."""
-    paths = log_files()
-    if not paths:
+    handler = _log_handler()
+    if handler is None:
         return None
+    # Keep filenames stable and close read handles before a rollover renames them on Windows.
+    handler.acquire()
+    try:
+        return _tail(_log_files(handler), limit)
+    finally:
+        handler.release()
+
+
+def _tail(paths: list[Path], limit: int) -> list[str]:
     remaining = TAIL_BYTES
     lines: list[str] = []
+    if limit <= 0:
+        return lines
     for path in reversed(paths):
         try:
             with path.open("rb") as file:

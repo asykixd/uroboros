@@ -60,6 +60,32 @@ def test_confirm_without_system_module_is_unhealthy(tmp_path):
     assert healthcheck.is_pending(tmp_path)
 
 
+def test_invalid_marker_cannot_fail_readiness(tmp_path):
+    healthcheck.arm(tmp_path, updater.Rollback("git", SHA), "1", "2")
+    (service_state.directory(tmp_path) / healthcheck.MARKER).write_text("not json", "utf-8")
+    healthcheck.confirm(tmp_path, healthy=False)
+    assert not healthcheck.is_pending(tmp_path)
+
+
+def test_database_restore_failure_keeps_trial_code_installed(tmp_path, ran, monkeypatch):
+    path = tmp_path / "uroboros.db"
+    db = Database(path)
+    db.set(MAIN_OWNER, "schema", 1)
+    healthcheck.arm(tmp_path, updater.Rollback("git", SHA), "1", "2")
+    pending = healthcheck.begin(tmp_path)
+    healthcheck.snapshot_database(tmp_path, db)
+    db.close()
+
+    def fail_restore(self, snapshot):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Database, "replace_all", fail_restore)
+    assert not healthcheck.rollback(tmp_path, pending, "failed trial")
+    assert not ran
+    assert (service_state.directory(tmp_path) / healthcheck._DB_SNAPSHOT).is_file()
+    assert "disk full" in healthcheck.take_notice(tmp_path)["output"]
+
+
 def test_marker_never_holds_commands(tmp_path):
     with pytest.raises(ValueError):
         healthcheck.arm(tmp_path, updater.Rollback("git", "; rm -rf ~"), "1.0.0", "x")
@@ -78,6 +104,14 @@ def test_modified_authenticated_marker_never_runs_rollback(tmp_path, ran):
     state["record"]["rollback"]["ref"] = "b" * 40
     marker.write_text(json.dumps(state), "utf-8")
     assert healthcheck.begin(tmp_path) is None and not ran
+
+
+def test_authenticated_marker_for_another_installation_never_rolls_back(tmp_path, ran, monkeypatch):
+    healthcheck.arm(tmp_path, updater.Rollback("git", SHA), "1", "2")
+    pending = healthcheck.begin(tmp_path)
+    monkeypatch.setattr(healthcheck, "_identity", lambda kind: "local:git:a-different-checkout")
+    assert not healthcheck.rollback(tmp_path, pending, "failed trial") and not ran
+    assert not healthcheck.is_pending(tmp_path)
 
 
 def test_modified_rollback_wheel_never_runs_pip(tmp_path, ran, monkeypatch):
@@ -191,6 +225,19 @@ def test_failure_after_confirm_does_not_roll_back(tmp_path, start, ran):
     with pytest.raises(RuntimeError):
         start(crash_later)
     assert not ran
+
+
+def test_transient_telegram_failure_preserves_trial(tmp_path, start, ran):
+    healthcheck.arm(tmp_path, updater.Rollback("git", SHA), "1", "2")
+
+    async def unavailable():
+        raise healthcheck.TelegramUnavailable("Telegram temporarily unavailable")
+
+    for _ in range(healthcheck.MAX_ATTEMPTS + 1):
+        with pytest.raises(healthcheck.TelegramUnavailable):
+            start(unavailable)
+    assert not ran
+    assert healthcheck.begin(tmp_path).attempts == 1
 
 
 def test_failed_rollback_stops_instead_of_restarting(tmp_path, start, monkeypatch):

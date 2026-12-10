@@ -8,7 +8,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from telethon import errors
 
-from uroboros import web
+from uroboros import web, web_access
 from uroboros.config import Config
 
 API_HASH = "0123456789abcdef0123456789abcdef"
@@ -160,7 +160,8 @@ def test_http_requires_token(tmp_path, monkeypatch):
         token = "tok"
         async with TestClient(TestServer(web.make_app(flow, token))) as http:
             headers = {"Origin": str(http.make_url("/")).rstrip("/")}
-            assert (await http.get("/")).status == 403
+            entry = await http.get("/")
+            assert entry.status == 403 and entry.headers["Referrer-Policy"] == "same-origin"
             assert (await http.get("/?token=bad")).status == 403
             assert (await http.get(f"/?token={token}")).status == 403
             denied = await http.post("/", data={"csrf": "bad", "action": "phone", "phone": "+79000000000"})
@@ -170,12 +171,18 @@ def test_http_requires_token(tmp_path, monkeypatch):
             assert exchange.status == 303 and exchange.headers["Location"] == "/"
             assert "HttpOnly" in exchange.headers["Set-Cookie"] and "SameSite=Strict" in exchange.headers["Set-Cookie"]
             assert (await http.post("/session", headers=headers, data={"key": token})).status == 403
-            page = await (await http.get("/")).text()
+            page_response = await http.get("/")
+            assert page_response.headers["Referrer-Policy"] == "same-origin"
+            page = await page_response.text()
+            assert 'name="referrer"' not in page
             assert 'name="phone"' in page and f'value="{token}"' not in page
             csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
             form = aiohttp.FormData({"csrf": csrf, "action": "phone"})
             form.add_field("phone", b"+79000000000", filename="phone.txt")
             assert (await http.post("/", headers=headers, data=form)).status == 400 and flow.state == "phone"
+            incomplete = {"csrf": csrf, "action": "phone"}
+            assert (await http.post("/", headers=headers, data=incomplete)).status == 400
+            assert flow.state == "phone"
 
             send_code = {"csrf": csrf, "action": "phone", "phone": "+79000000000"}
             responses = await asyncio.gather(
@@ -198,6 +205,75 @@ def test_render_escapes_errors(tmp_path):
     flow.error = "<script>"
     page = web.render(flow, "t")
     assert "<script>" not in page and "&lt;script&gt;" in page
+
+
+def test_https_panel_cookie_expires(tmp_path, monkeypatch):
+    monkeypatch.setenv("PANEL_ORIGIN", "https://Panel.Example.org:443/")
+    _, origin = web_access.panel_url("127.0.0.1", 8080, "PANEL_ORIGIN")
+    assert origin == "https://panel.example.org"
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(web_access, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    async def scenario():
+        flow, _ = make_flow(tmp_path, config(tmp_path))
+        access = web_access.PanelAccess("initial", name="login", session_age=1, origin=origin)
+        async with TestClient(TestServer(web.make_app(flow, "initial", access=access))) as http:
+            response = await http.post(
+                "/session", data={"key": "initial"}, headers={"Origin": origin}, allow_redirects=False
+            )
+            cookie = response.cookies["uroboros_login"]
+            assert response.status == 303 and cookie["secure"] and cookie["httponly"] and cookie["samesite"] == "Strict"
+            headers = {"Cookie": f"uroboros_login={cookie.value}"}
+            assert (await http.get("/", headers=headers)).status == 200
+            clock.now += 1
+            assert (await http.get("/", headers=headers)).status == 403
+
+    asyncio.run(scenario())
+
+
+def test_invalid_bind_disconnects_supplied_client(tmp_path):
+    async def scenario():
+        telegram = FakeTelegram()
+        await telegram.connect()
+        with pytest.raises(SystemExit, match="loopback"):
+            await web.first_login(config(tmp_path), tmp_path, telegram, host="192.0.2.1")
+        assert not telegram.connected
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_waits_for_active_login_step(tmp_path):
+    async def scenario():
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        flow, telegram = make_flow(tmp_path, config(tmp_path))
+
+        async def send_code(_phone):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        telegram.send_code_request = send_code
+        access = web_access.PanelAccess("initial", name="login", session_age=300, origin=None)
+        app = web.make_app(flow, "initial", access=access)
+        async with TestClient(TestServer(app)) as http:
+            origin = str(http.make_url("/")).rstrip("/")
+            headers = {"Origin": origin}
+            response = await http.post("/session", data={"key": "initial"}, headers=headers, allow_redirects=False)
+            assert response.status == 303
+            form = {"action": "phone", "phone": "+79000000000", "csrf": access.csrf}
+            request = asyncio.create_task(http.post("/", data=form, headers=headers))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                await asyncio.wait_for(app.shutdown(), 2)
+                assert stopped.is_set() and flow.state == "phone"
+            finally:
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
+    asyncio.run(scenario())
 
 
 def test_first_login_returns_after_sign_in(tmp_path, monkeypatch):

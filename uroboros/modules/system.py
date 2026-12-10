@@ -9,6 +9,7 @@ import telethon
 
 import uroboros
 from uroboros import Module, command, healthcheck, logs, loop, updater, utils
+from uroboros.confirmations import Confirmations
 from uroboros.errors import InlineError
 
 CHECK_EVERY = 24 * 3600
@@ -52,7 +53,10 @@ class System(Module):
         "latest": "✅ <b>The latest version is installed</b> <code>{version}</code> · channel {channel}",
         "btn_update": "✅ Update",
         "cancel": "✖️ Cancel",
-        "install_hint": "💡 <i>Install: <code>{prefix}update -f</code></i>",
+        "install_hint": "💡 <i>Install within 5 minutes: <code>{command}</code></i>",
+        "confirmation_expired": "❌ <b>Confirmation is missing or expired</b>",
+        "update_busy": "⏳ <b>An update or branch switch is already running</b>",
+        "update_not_armed": "❌ <b>Could not prepare automatic rollback</b>",
         "available": "🆕 <b>Update available</b> · {label}",
         "changes": " · changes: {count}",
         "releases": '📰 What\'s new — in the <a href="{url}">GitHub releases</a>',
@@ -80,7 +84,7 @@ class System(Module):
         "downloading_branch": "⏳ <b>Downloading branch {branch}...</b>",
         "btn_to_dev": "🧪 Switch to dev",
         "btn_to_master": "🛡 Back to master",
-        "switch_force_hint": "💡 <i>Switch: <code>{prefix}dev {arg} -f</code></i>",
+        "switch_force_hint": "💡 <i>Switch within 5 minutes: <code>{command}</code></i>",
         "versions": "🐍 Version: <code>{old}</code> → <code>{new}</code>",
         "to_dev": "🧪 <b>Switch to the dev branch build?</b>",
         "dev_warning": "⚠️ New features before testing: bugs are possible",
@@ -140,7 +144,10 @@ class System(Module):
         "latest": "✅ <b>Установлена последняя версия</b> <code>{version}</code> · канал {channel}",
         "btn_update": "✅ Обновить",
         "cancel": "✖️ Отмена",
-        "install_hint": "💡 <i>Установить: <code>{prefix}update -f</code></i>",
+        "install_hint": "💡 <i>Установить в течение 5 минут: <code>{command}</code></i>",
+        "confirmation_expired": "❌ <b>Подтверждение отсутствует или истекло</b>",
+        "update_busy": "⏳ <b>Уже выполняется обновление или переключение ветки</b>",
+        "update_not_armed": "❌ <b>Не удалось подготовить автоматический откат</b>",
         "available": "🆕 <b>Доступно обновление</b> · {label}",
         "changes": " · изменений: {count}",
         "releases": '📰 Что нового — в <a href="{url}">релизах на GitHub</a>',
@@ -168,7 +175,7 @@ class System(Module):
         "downloading_branch": "⏳ <b>Скачиваю ветку {branch}...</b>",
         "btn_to_dev": "🧪 Перейти на dev",
         "btn_to_master": "🛡 Вернуться на master",
-        "switch_force_hint": "💡 <i>Переключить: <code>{prefix}dev {arg} -f</code></i>",
+        "switch_force_hint": "💡 <i>Переключить в течение 5 минут: <code>{command}</code></i>",
         "versions": "🐍 Версия: <code>{old}</code> → <code>{new}</code>",
         "to_dev": "🧪 <b>Перейти на сборку из ветки dev?</b>",
         "dev_warning": "⚠️ Новые возможности до проверки: возможны ошибки",
@@ -312,6 +319,23 @@ class System(Module):
         finally:
             await utils.restart(self.client)
 
+    def __init__(self):
+        self._confirmations = Confirmations()
+        self._update_lock = asyncio.Lock()
+
+    def _confirm_hint(self, message, action, payload, hint):
+        requester = self._confirmations.requester(message, self.loader.security.me_id)
+        code = self._confirmations.issue(action, requester, payload)
+        return self.strings(hint, command=f"{self._prefix()}{action} --confirm {code}")
+
+    async def _confirm_action(self, message, args, action, apply):
+        requester = self._confirmations.requester(message, self.loader.security.me_id)
+        payload = self._confirmations.consume(action, requester, args[1]) if len(args) == 2 else None
+        if payload is None:
+            await utils.answer(message, self.strings("confirmation_expired"))
+            return
+        await apply(payload, lambda text: utils.answer(message, text), message)
+
     @command("update", access="owner", emoji="🆕")
     async def update(self, message):
         """[-f | channel stable|beta | notify on|off] — update: changelog first, then confirmation"""
@@ -334,6 +358,9 @@ class System(Module):
         if not updater.is_git_checkout() and not updater.is_pip_install():
             await utils.answer(message, self.strings("no_updater"))
             return
+        if args and args[0] == "--confirm":
+            await self._confirm_action(message, args, "update", self._install)
+            return
 
         await utils.answer(message, self.strings("checking"))
         update = await self._check()
@@ -355,7 +382,7 @@ class System(Module):
                 return
             except InlineError:
                 pass  # e.g. inline bots are banned in this chat
-        await utils.answer(message, text + "\n" + self.strings("install_hint", prefix=self._prefix()))
+        await utils.answer(message, text + "\n" + self._confirm_hint(message, "update", update, "install_hint"))
 
     def _get_channel(self):
         return self.db.get("channel", updater.DEFAULT_CHANNEL)
@@ -384,12 +411,14 @@ class System(Module):
         await self._install(update, report, None)
 
     async def _install(self, update, report, message):
+        async def action():
+            return await (
+                updater.install(update, data_dir=self._data_dir)
+                if updater.is_git_checkout()
+                else updater.install_pip(update, uroboros.__version__, data_dir=self._data_dir)
+            )
+
         await report(self.strings("installing"))
-        action = (
-            updater.install(update, data_dir=self._data_dir)
-            if updater.is_git_checkout()
-            else updater.install_pip(update, uroboros.__version__, data_dir=self._data_dir)
-        )
         await self._apply(action, report, message, self.strings("updated"), update.label)
 
     async def _check(self):
@@ -398,14 +427,17 @@ class System(Module):
             return await updater.check(self._get_channel())
         return await updater.check_pip(self._get_channel(), uroboros.__version__)
 
-    async def _apply(self, action, report, message, done, label):
-        """Waits for ``action`` (update or branch switch) and restarts; shows errors through ``report``.
+    async def _apply(self, action, report, message, done, label, *, use_beta=False):
+        """Serialize installations and branch switches while applying the selected release."""
+        if self._update_lock.locked():
+            await report(self.strings("update_busy"))
+            return
+        async with self._update_lock:
+            await self._apply_release(action, report, message, done, label, use_beta)
 
-        Before restarting it records how to return to the previous version: if the new one doesn't get ready,
-        ``main`` rolls it back by itself.
-        """
+    async def _apply_release(self, action, report, message, done, label, use_beta):
         try:
-            rollback = await action
+            rollback = await action()
         except updater.InstallError as e:
             text = f"❌ <b>{utils.escape_html(e.stage)}</b>\n" + code_quote(e.output)
             if e.rolled_back:
@@ -420,12 +452,25 @@ class System(Module):
         try:
             healthcheck.arm(self._data_dir, rollback, uroboros.__version__, label)
         except (OSError, ValueError):
-            log.exception("Не удалось подготовить откат: новая версия будет без проверки запуска")
+            log.exception("Не удалось подготовить откат, возвращаю прежнюю версию")
+            undone, reason = await healthcheck.undo_install(self._data_dir, rollback)
+            text = self.strings("update_not_armed") + "\n"
+            if undone:
+                text += self.strings("rolled_back")
+            else:
+                log.error("Не удалось вернуть прежнюю версию: %s", reason)
+                text += self.strings("rollback_failed") + "\n" + code_quote(reason)
+            await report(text)
+            return
+        if use_beta:
+            self.db.set("channel", "beta")
         if message is not None:
             await self.restart(message)
         else:
-            await report(done)
-            await utils.restart(self.client)
+            try:
+                await asyncio.wait_for(report(done), timeout=5)
+            finally:
+                await utils.restart(self.client)
 
     @command("dev", access="owner", emoji="🌿")
     async def dev(self, message):
@@ -439,6 +484,9 @@ class System(Module):
             return
         if not updater.is_git_checkout() and not updater.is_pip_install():
             await utils.answer(message, self.strings("no_branches"))
+            return
+        if args and args[0] == "--confirm":
+            await self._confirm_action(message, args, "dev", self._switch)
             return
         if not args:
             branch = await self._branch()
@@ -483,7 +531,7 @@ class System(Module):
                 return
             except InlineError:
                 pass
-        await utils.answer(message, text + "\n" + self.strings("switch_force_hint", prefix=prefix, arg=args[0]))
+        await utils.answer(message, text + "\n" + self._confirm_hint(message, "dev", target, "switch_force_hint"))
 
     @staticmethod
     async def _branch():
@@ -507,22 +555,20 @@ class System(Module):
 
     async def _switch(self, target, report, message):
         async def action():
-            rollback = await (
+            return await (
                 updater.switch(target, data_dir=self._data_dir)
                 if updater.is_git_checkout()
                 else updater.switch_pip(target, data_dir=self._data_dir)
             )
-            if target.branch == "dev":
-                self.db.set("channel", "beta")  # stable means master tags; dev has none
-            return rollback
 
         await report(self.strings("switching", branch=target.branch))
         await self._apply(
-            action(),
+            action,
             report,
             message,
             self.strings("switched", branch=target.branch),
             f"{target.branch} {target.version}",
+            use_beta=target.branch == "dev",
         )
 
     async def _channel(self, message, args):

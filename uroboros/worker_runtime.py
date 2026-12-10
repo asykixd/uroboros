@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from . import logs, utils
+from . import logs, processes, utils
 from .decorators import COMMAND_ATTR, CommandInfo
 from .errors import LoadError
 from .ratelimit import module_context
@@ -51,10 +51,17 @@ def docker_env() -> dict[str, str]:
 
 
 class Worker:
-    def __init__(self, process: asyncio.subprocess.Process, docker: list[str], name: str):
+    def __init__(
+        self,
+        process: asyncio.subprocess.Process,
+        docker: list[str],
+        name: str,
+        config: tempfile.TemporaryDirectory | None = None,
+    ):
         self.process = process
         self._docker = docker
         self._name = name
+        self._config = config
         self._lock = asyncio.Lock()
         self._sequence = 0
         self._close_task: asyncio.Task | None = None
@@ -64,50 +71,57 @@ class Worker:
         if IMAGE_NAME.fullmatch(image) is None:
             raise LoadError("Некорректное имя образа расширений")
         name = f"uroboros-extension-{uuid.uuid4().hex}"
-        with tempfile.TemporaryDirectory(prefix="uroboros-docker-") as config:
-            docker = docker_client(config)
+        config = tempfile.TemporaryDirectory(prefix="uroboros-docker-")
+        docker = docker_client(config.name)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *docker,
+                "run",
+                "--rm",
+                "--name",
+                name,
+                "--pull",
+                "never",
+                "--init",
+                "--interactive",
+                "--network",
+                "none",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--user",
+                "65534:65534",
+                "--pids-limit",
+                "32",
+                "--memory",
+                "256m",
+                "--memory-swap",
+                "256m",
+                "--cpus",
+                "0.5",
+                "--log-driver",
+                "none",
+                "--tmpfs",
+                "/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
+                image,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=RESPONSE_LIMIT,
+                env=docker_env(),
+            )
+        except OSError as error:
+            config.cleanup()
+            raise LoadError("Для изолированного расширения нужен локальный Docker Engine") from error
+        except BaseException:
             try:
-                process = await asyncio.create_subprocess_exec(
-                    *docker,
-                    "run",
-                    "--rm",
-                    "--name",
-                    name,
-                    "--pull",
-                    "never",
-                    "--init",
-                    "--interactive",
-                    "--network",
-                    "none",
-                    "--read-only",
-                    "--cap-drop",
-                    "ALL",
-                    "--security-opt",
-                    "no-new-privileges",
-                    "--user",
-                    "65534:65534",
-                    "--pids-limit",
-                    "32",
-                    "--memory",
-                    "256m",
-                    "--memory-swap",
-                    "256m",
-                    "--cpus",
-                    "0.5",
-                    "--log-driver",
-                    "none",
-                    "--tmpfs",
-                    "/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
-                    image,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    limit=RESPONSE_LIMIT,
-                    env=docker_env(),
-                )
-            except OSError as error:
-                raise LoadError("Для изолированного расширения нужен локальный Docker Engine") from error
-        return cls(process, docker, name)
+                await cls._remove(docker, name)
+            finally:
+                config.cleanup()
+            raise
+        return cls(process, docker, name, config)
 
     async def request(self, op: str, timeout: int = COMMAND_LIMIT, **payload: Any) -> Any:
         async def exchange() -> Any:
@@ -121,7 +135,7 @@ class Worker:
                 proc.stdin.write(frame({"id": expected, "op": op, **payload}, REQUEST_LIMIT))
                 await proc.stdin.drain()
                 raw = await proc.stdout.readline()
-                if not raw or len(raw) > RESPONSE_LIMIT:
+                if not raw.endswith(b"\n") or len(raw) > RESPONSE_LIMIT:
                     raise ValueError("Invalid worker frame size")
                 data = json.loads(raw)
                 if not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] != expected:
@@ -147,19 +161,33 @@ class Worker:
         await asyncio.shield(self._close_task)
 
     async def _stop(self) -> None:
-        if self.process.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                self.process.kill()
-        with contextlib.suppress(OSError, asyncio.TimeoutError):
-            await asyncio.wait_for(self.process.communicate(), 5)
-        if not self._docker:
-            return
+        try:
+            if self.process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    self.process.kill()
+            if self._docker:
+                await self._remove(self._docker, self._name)
+
+            async def reap() -> None:
+                # An in-flight exchange owns the reader until the closed pipe wakes it.
+                async with self._lock:
+                    await processes.drain(self.process)
+
+            with contextlib.suppress(OSError, asyncio.TimeoutError):
+                await asyncio.wait_for(reap(), 5)
+        finally:
+            if self._config is not None:
+                self._config.cleanup()
+
+    @staticmethod
+    async def _remove(docker: list[str], name: str) -> None:
         with contextlib.suppress(OSError, asyncio.TimeoutError):
             cleanup = await asyncio.create_subprocess_exec(
-                *self._docker,
+                *docker,
                 "rm",
                 "-fv",
-                self._name,
+                name,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
                 env=docker_env(),
@@ -167,12 +195,26 @@ class Worker:
             try:
                 await asyncio.wait_for(cleanup.wait(), 5)
             except asyncio.TimeoutError:
-                cleanup.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    cleanup.kill()
                 await cleanup.wait()
 
 
 def _text(value: object, limit: int) -> bool:
     return isinstance(value, str) and len(value) <= limit and all(char.isprintable() or char == "\n" for char in value)
+
+
+def validate_result(response: Any, can_reply: bool) -> None:
+    if not isinstance(response, dict) or set(response) != {"state", "reply"}:
+        raise ValueError("Invalid worker result")
+    state, reply = response["state"], response["reply"]
+    if not isinstance(state, dict) or len(state) > 256:
+        raise ValueError("Invalid worker state")
+    frame(state, STATE_LIMIT)
+    # SQLite stores JSON as UTF-8 text and cannot accept lone surrogates.
+    json.dumps(state, ensure_ascii=False).encode("utf-8")
+    if reply is not None and (not can_reply or not _text(reply, TEXT_LIMIT)):
+        raise ValueError("Reply does not match the declared capability")
 
 
 def _command(row: Any) -> CommandInfo:
@@ -208,22 +250,22 @@ class WorkerModule(Module):
         self._published = False
         self._state: dict[str, Any] = {}
 
-    def _store(self, response: Any) -> str | None:
-        if not isinstance(response, dict) or set(response) != {"state", "reply"}:
-            raise LoadError("Некорректный результат расширения")
-        state, reply = response["state"], response["reply"]
+    async def _apply(self, op: str, timeout: int = COMMAND_LIMIT, **payload: Any) -> str | None:
+        response = await self.worker.request(op, timeout, **payload)
         try:
-            if not isinstance(state, dict) or len(state) > 256:
-                raise ValueError("Invalid worker state")
-            frame(state, STATE_LIMIT)
-            if reply is not None and (not self.can_reply or not _text(reply, TEXT_LIMIT)):
-                raise ValueError("Reply does not match the declared capability")
+            validate_result(response, self.can_reply)
         except (ValueError, RecursionError) as error:
+            await self.worker.close()
             raise LoadError("Расширение вернуло недопустимое состояние или ответ") from error
-        self._state = state
         if self._published:
-            self.persist()
-        return reply
+            try:
+                with module_context(None):
+                    self.loader.db.set(WORKER_OWNER, self._stem, response["state"])
+            except Exception:
+                await self.worker.close()
+                raise
+        self._state = response["state"]
+        return response["reply"]
 
     def persist(self) -> None:
         with module_context(None):
@@ -234,15 +276,15 @@ class WorkerModule(Module):
 
     async def on_load(self) -> None:
         state = self.loader.db.get(WORKER_OWNER, self._stem, {})
-        self._store(await self.worker.request("start", state=state))
+        await self._apply("start", state=state)
 
     async def on_dlmod(self) -> None:
-        self._store(await self.worker.request("installed"))
+        await self._apply("installed")
 
     async def on_unload(self) -> None:
         try:
             with contextlib.suppress(LoadError):
-                self._store(await self.worker.request("stop", 2))
+                await self._apply("stop", 2)
         finally:
             await self.worker.close()
 
@@ -253,13 +295,12 @@ class WorkerModule(Module):
         if self._command_lock.locked():
             raise LoadError("Расширение занято другой командой")
         async with self._command_lock:
-            result = await self.worker.request(
+            reply = await self._apply(
                 "command",
                 command=command,
                 text=(message.raw_text or "")[:4096],
                 flags={key: bool(getattr(message, key, False)) for key in MESSAGE_FLAGS},
             )
-            reply = self._store(result)
             if reply is not None:
                 await utils.answer(message, utils.escape_html(reply))
 

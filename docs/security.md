@@ -21,6 +21,10 @@ Each level includes the ones below it. Change a command's level with `.security 
 `.security <command> default`. `.security` alone shows groups, overridden permissions, frozen and trusted modules.
 Installation, restore, and update commands require the owner level. `.e` and `.t` require `UROBOROS_ENABLE_EVAL=1`
 on the host and run from the account's Saved Messages.
+In this mode, `.e` and `.t` run in separate processes with bounded time and output. Set `UROBOROS_ENABLE_EVAL=live`
+only if `.e` needs live bot objects such as `client`, `db` or `message`. Live mode runs trusted Python in the bot
+process, where blocking code can stop the bot from responding. Both modes execute with the host user's permissions.
+Text confirmations for installation and updates expire after five minutes and apply the reviewed source or release once.
 With the inline bot running, it opens a menu: flood limits, module protection (removing it asks for confirmation),
 command permissions and unfreezing. The text subcommands keep working.
 
@@ -36,7 +40,7 @@ Before `.dlm`, `.lm`, `.uplm` and `.restore`, Uroboros reads the module source a
 - Uroboros system settings and protection: access rights, trusted modules, flood protection, inline bot token.
 
 A module with dangerous code isn't installed until you confirm explicitly: the "Install anyway" button or `-f`
-(`.dlm -f`, `.uplm -f`, `.restore -f`). This applies to modules from connected repos too.
+(`.dlm -f`, `.uplm -f`, `.restore -f <code>`). This applies to modules from connected repos too.
 
 Suspicious things (environment variables, shell commands, file deletion, `config.json`, `exec` of a string, channel
 joins) are listed separately in the reply but don't block install.
@@ -48,8 +52,8 @@ undeclared usage triggers a warning. See [Writing modules](modules.md#file-heade
 
 - Module downloads and redirects use public HTTPS hosts on port 443. Downloads have a time limit and a size limit.
 - A module from an unconnected source needs confirmation showing its origin and line count.
-- The first module from a connected repo requires approval. Later installs from that repo can proceed automatically
-  when the download is pinned to a commit and the scan finds no dangerous code. `.delrepo` forgets the approval.
+- Each new source or version requires approval even in a connected repo. Reinstalling an already installed artifact
+  can proceed automatically only when its source, commit pin and approved SHA-256 match and the scan finds no dangerous code.
 - GitHub modules and libraries are pinned to a commit: the file is fetched by SHA, and the confirmation shows
   which commit.
 - `.uplm` shows each module's and library's diff and updates after confirmation.
@@ -112,13 +116,17 @@ Telegram requests from third-party modules are counted. A module that sends too 
 
 The `data/` directory contains the session, `config.json`, and the database. Keep this directory private.
 `.backup` archives module settings and sources. Module settings may contain private data, so store these archives privately.
+The portable ZIP excludes local access and service settings, redacts recognized secrets from settings, and refuses to
+export a source file containing a recognized secret. Use the encrypted local export for such a file.
+Private worker storage is included only in full backups.
 
 `.backup auto <hours> [keep]` sends a backup on a schedule (off by default) to Saved Messages, or to the chat set
 in `.cfg backup chat`: pick only a chat nobody else can read. The bot deletes its own autobackups beyond the last
 `keep` (5 by default, 0 keeps all); backups sent by hand are never deleted.
 
-`.restore` previews the import of module settings and sources. `.restore -f` applies it using local access levels,
-bot credentials and source approvals. A module keeps its local trust when its source hash matches the approved hash.
+`.restore` previews the import of module settings and sources. `.restore -f <code>` applies that preview using local
+access levels, bot credentials and source approvals. Each code works once for the same requester, chat and archive
+within five minutes. A module keeps its local trust when its source hash matches the approved hash.
 
 Stop Uroboros and run `uroboros --export-full-backup backup.urb` from the local console to create an encrypted full
 archive. Keep the archive and `data/.service/state.key` in separate private locations. Run

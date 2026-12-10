@@ -27,6 +27,7 @@ jobs:
         run: |
           test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
           commit=$(git rev-parse HEAD)
+          test "$commit" = "$GITHUB_SHA"
           test "$commit" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
           git merge-base --is-ancestor "$commit" refs/remotes/origin/master
           export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$commit")"
@@ -36,7 +37,9 @@ jobs:
           cp install.sh release/
           cp .github/constraints.txt release/constraints.txt
           python -m venv "$RUNNER_TEMP/release-env"
+          "$RUNNER_TEMP/release-env/bin/python" -m pip install -c .github/constraints.txt --upgrade pip
           "$RUNNER_TEMP/release-env/bin/python" -m pip install -c .github/constraints.txt dist/*.whl
+          "$RUNNER_TEMP/release-env/bin/python" -m pip check
           cyclonedx-py environment --output-reproducible --output-file release/sbom.cdx.json \
             "$RUNNER_TEMP/release-env/bin/python"
           python scripts/release_manifest.py "$RELEASE_TAG" "$commit" dist release

@@ -1,7 +1,8 @@
 import asyncio
+import re
 
 import pytest
-from conftest import FakeMessage
+from conftest import FakeMessage, builtin_globals
 
 from uroboros import download
 from uroboros.errors import LoadError
@@ -41,14 +42,53 @@ def test_uplm_updates_changed_modules(builtin_loader, monkeypatch):
 
     remote["https://example.com/demo.py"] = V2.encode()
     text = run_command(loader, ".uplm demo")
-    assert text.startswith("🔃 <b>Обновить модули?") and "<b>Demo</b> · +1 −1" in text and "uplm -f demo" in text
+    assert text.startswith("🔃 <b>Обновить модули?") and "<b>Demo</b> · +1 −1" in text and "uplm --confirm " in text
     assert '-    @command("one")' in text and '+    @command("two")' in text
     assert loader.get_command("one") is not None
 
-    text = run_command(loader, ".uplm -f demo")
+    confirm = "." + re.search(r"uplm --confirm [0-9a-f]{16}", text)[0]
+    remote.clear()  # Confirming uses the sources already shown, even if the remote has changed.
+    text = run_command(loader, confirm)
     assert text.startswith("✅") and "обновлён (+1 −1)" in text
     assert loader.get_command("one") is None
     assert loader.get_command("two") is not None
+    assert "Подтверждение отсутствует" in run_command(loader, confirm)
+
+
+def test_lm_stops_an_oversized_download_without_advertised_size(builtin_loader, monkeypatch):
+    class Attachment(FakeMessage):
+        class file:
+            size = None
+            name = "demo.py"
+
+        async def get_reply_message(self):
+            return None
+
+        async def download_media(self, file):
+            file.write(b"1234")
+            file.write(b"5678")
+
+    monkeypatch.setitem(builtin_globals("loader_cmds"), "MAX_SIZE", 4)
+    with pytest.raises(LoadError, match="Файл модуля больше"):
+        asyncio.run(builtin_loader.get_command("lm").func(Attachment(".lm")))
+    assert not builtin_loader.installed()
+
+
+def test_uplm_keeps_old_modules_when_one_update_cannot_activate(builtin_loader, monkeypatch):
+    loader = builtin_loader
+    sibling = V1.replace("Demo", "Other").replace('"one"', '"other"')
+    asyncio.run(loader.install(V1, "https://example.com/demo.py"))
+    asyncio.run(loader.install(sibling, "https://example.com/other.py"))
+    newer = {"https://example.com/demo.py": V2, "https://example.com/other.py": "def invalid("}
+
+    async def fake_download(url):
+        return newer[url].encode()
+
+    monkeypatch.setattr(download, "download", fake_download)
+    assert "обновились" in run_command(loader, ".uplm -f")
+    assert loader.get_command("one") and loader.get_command("other")
+    assert loader.get_command("two") is None
+    assert (loader.modules_dir / "demo.py").read_text("utf-8") == V1
 
 
 def test_dlm_asks_before_installing_from_unknown_source(builtin_loader, monkeypatch):
@@ -63,14 +103,14 @@ def test_dlm_asks_before_installing_from_unknown_source(builtin_loader, monkeypa
 
     text = run_command(loader, ".dlm someone/mods/demo")
     lines = f"<code>{len(V1.splitlines())}</code>"
-    assert "Установить модуль?" in text and lines in text and "dlm -f someone/mods/demo" in text
+    assert "Установить модуль?" in text and lines in text and "dlm --confirm " in text
     assert loader.get_command("one") is None
 
     assert run_command(loader, ".dlm -f someone/mods/demo").startswith("✅")
     asyncio.run(loader.uninstall("Demo"))
 
     loader.get_module("loader").db.set("repos", ["Someone/Mods"])
-    assert "Первый модуль из репозитория Someone/Mods" in run_command(loader, ".dlm someone/mods/demo")
+    assert "версию из репозитория Someone/Mods" in run_command(loader, ".dlm someone/mods/demo")
 
 
 def test_dlm_asks_before_first_install_from_connected_repo(builtin_loader, monkeypatch):
@@ -84,8 +124,8 @@ def test_dlm_asks_before_first_install_from_connected_repo(builtin_loader, monke
     loader_module.db.set("repos", ["Someone/Mods"])
 
     text = run_command(loader, ".dlm demo")
-    assert "Установить модуль?" in text and "Первый модуль из репозитория Someone/Mods" in text
-    assert "dlm -f demo" in text and loader.get_command("one") is None
+    assert "Установить модуль?" in text and "версию из репозитория Someone/Mods" in text
+    assert "dlm --confirm " in text and loader.get_command("one") is None
 
     assert run_command(loader, ".dlm -f demo").startswith("✅")
     asyncio.run(loader.uninstall("Demo"))
@@ -93,12 +133,14 @@ def test_dlm_asks_before_first_install_from_connected_repo(builtin_loader, monke
     from uroboros import github
 
     monkeypatch.setattr(github, "resolve_commit", lambda repo, ref: "1" * 40)
+    assert "Установить модуль?" in run_command(loader, ".dlm demo")
+    assert run_command(loader, ".dlm -f demo").startswith("✅")
     assert run_command(loader, ".dlm demo").startswith("✅")
     asyncio.run(loader.uninstall("Demo"))
 
     run_command(loader, ".delrepo someone/mods")
     run_command(loader, ".addrepo someone/mods")
-    assert "Первый модуль из репозитория" in run_command(loader, ".dlm demo")
+    assert "версию из репозитория" in run_command(loader, ".dlm demo")
 
 
 def test_dlm_checks_repo_manifest(builtin_loader, monkeypatch):

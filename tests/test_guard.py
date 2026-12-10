@@ -83,15 +83,22 @@ def test_dangerous_requests_are_blocked(env):
 
 def test_session_is_hidden_from_module_code(env):
     loader, _, _ = env
-    client = UroborosClient(MemorySession(), 1, "hash")
-    client.guard = loader.guard
-    loader.get_module("demo").client = client
-    with pytest.raises(guard.ModuleBlocked, match="сессию"):
-        call(loader, "demo", "session")
-    assert isinstance(client.session, MemorySession)  # код ядра и Telethon читает как раньше
 
-    loader.guard.set_trusted("demo", True)
-    assert call(loader, "demo", "session") is client.session
+    async def run():
+        client = UroborosClient(MemorySession(), 1, "hash")
+        client.guard = loader.guard
+        module = loader.get_module("demo")
+        module.client = client
+        session = loader.get_command("session").func
+        with module_context(module), pytest.raises(guard.ModuleBlocked, match="сессию"):
+            await session(FakeMessage(".session"))
+        assert isinstance(client.session, MemorySession)
+
+        loader.guard.set_trusted("demo", True)
+        with module_context(module):
+            assert await session(FakeMessage(".session")) is client.session
+
+    asyncio.run(run())
 
 
 def test_confirming_install_and_disabling_guard_are_separate(builtin_loader):

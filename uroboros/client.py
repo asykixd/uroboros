@@ -34,8 +34,11 @@ class UroborosClient(TelegramClient):
     def add_event_handler(self, callback, event=None):
         module = current_module.get()
         loader = self.guard.loader if self.guard is not None else None
-        if loader is None or loader.registration(module) is None:
+        if loader is None or module is None:
             return super().add_event_handler(callback, event)
+        registration = loader.registration(module)
+        if registration is None or not registration.active:
+            return None
 
         def scope_filter(original):
             async def checked(event):
@@ -51,11 +54,14 @@ class UroborosClient(TelegramClient):
             return checked
 
         async def wrapped(event):
-            with loader.handler_context(module) as active:
-                if active:
-                    result = callback(event)
-                    if inspect.isawaitable(result):
-                        await result
+            try:
+                with loader.handler_context(module) as active:
+                    if active:
+                        result = callback(event)
+                        if inspect.isawaitable(result):
+                            await result
+            except SystemExit:
+                log.exception("Ошибка в обработчике Telethon модуля %s", module.name)
 
         wrapped._uroboros_callback = callback
         wrapped._uroboros_module = module

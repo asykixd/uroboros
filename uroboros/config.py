@@ -43,7 +43,7 @@ class Config:
 
 def get_data_dir() -> Path:
     path = Path(os.environ.get("UROBOROS_DATA") or Path.cwd() / "data").resolve()
-    path.mkdir(parents=True, exist_ok=True)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix":
         # Здесь лежит сессия: доступ к ней = доступ к аккаунту.
         path.chmod(0o700)
@@ -51,7 +51,13 @@ def get_data_dir() -> Path:
 
 
 def _valid(api_id: str | None, api_hash: str | None) -> bool:
-    return bool(api_id and str(api_id).isdigit() and api_hash and re.fullmatch(r"[0-9a-f]{32}", api_hash))
+    return bool(
+        api_id
+        and re.fullmatch(r"\d{1,10}", api_id)
+        and 0 < int(api_id) <= 2**31 - 1
+        and api_hash
+        and re.fullmatch(r"[0-9a-f]{32}", api_hash)
+    )
 
 
 def save_credentials(data_dir: Path, api_id: int, api_hash: str) -> None:

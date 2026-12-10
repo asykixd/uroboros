@@ -7,6 +7,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -73,7 +74,8 @@ def _check_size(paths: list[Path]) -> None:
         raise ValueError("Набор зависимостей для отката слишком большой")
 
 
-def _pack(dist: metadata.Distribution, directory: Path, remaining: int) -> tuple[Path, int]:
+def pack_installed_wheel(dist: metadata.Distribution, directory: Path, remaining: int) -> tuple[Path, int]:
+    """Rebuild a local wheel from the existing wheel installation."""
     files = dist.files or ()
     metadata_files = [file for file in files if file.name == "WHEEL" and file.parent.name.endswith(".dist-info")]
     name = canonicalize_name(dist.metadata["Name"])
@@ -107,8 +109,8 @@ def _pack(dist: metadata.Distribution, directory: Path, remaining: int) -> tuple
             if file.is_absolute() or "\\" in file.as_posix():
                 raise ValueError(f"Некорректный путь в RECORD пакета {name}")
             source = Path(str(dist.locate_file(file))).resolve()
-            if not source.is_relative_to(site):
-                raise ValueError(f"Перенаправленный файл пакета {name}")
+            if not source.is_relative_to(site) or not source.is_file():
+                raise ValueError(f"Недоступный или перенаправленный файл пакета {name}: {file}")
             # A pip --target install may keep generated scripts under bin/ in its distribution root.
             if file.parts[0] in ("bin", "Scripts") and file.name.removesuffix(".exe") in scripts:
                 continue
@@ -131,6 +133,8 @@ def _pack(dist: metadata.Distribution, directory: Path, remaining: int) -> tuple
         record_name = (PurePosixPath(info) / "RECORD").as_posix()
         record.writerow((record_name, "", ""))
         archive.writestr(record_name, output.getvalue())
+    with path.open("rb+") as wheel:
+        os.fsync(wheel.fileno())
     return path, remaining
 
 
@@ -149,7 +153,7 @@ def prepare(data_dir: Path) -> str:
             dist = metadata.distribution(name)
             if str(Version(dist.version)) != version:
                 raise ValueError(f"Установленная версия {name} изменилась при подготовке снимка")
-            wheel, remaining = _pack(dist, wheel_dir, remaining)
+            wheel, remaining = pack_installed_wheel(dist, wheel_dir, remaining)
             wheels.append(wheel)
         _check_size(wheels)
         payload = json.dumps({wheel.name: _wheel_digest(wheel) for wheel in wheels}, sort_keys=True).encode("ascii")
@@ -157,7 +161,11 @@ def prepare(data_dir: Path) -> str:
         target = _root(data_dir, digest)
         if not target.exists():
             service_state.atomic_write(wheel_dir / "manifest.json", payload)
-            wheel_dir.rename(target)
+            try:
+                wheel_dir.rename(target)
+            except OSError:
+                if not target.is_dir():
+                    raise
             service_state.sync_directory(root)
         step(data_dir, digest)
         return digest

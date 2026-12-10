@@ -47,7 +47,7 @@ def test_download_source(monkeypatch):
 @pytest.mark.parametrize(
     ("answer", "error"),
     [
-        (b"x" * (download.MAX_SIZE + 1), "больше 2 МБ"),
+        pytest.param(b"x" * (download.MAX_SIZE + 1), "больше 2 МБ", id="oversized"),
         (404, "Не найдено"),
         (500, "HTTP 500"),
         (OSError("сеть недоступна"), "Не удалось скачать"),
@@ -116,3 +116,21 @@ def test_config_prompts_until_valid(data_dir, monkeypatch, capsys):
     assert (cfg.api_id, cfg.api_hash) == (123, API_HASH)
     assert "Попробуйте ещё раз" in capsys.readouterr().out
     assert json.loads((data_dir / "config.json").read_text("utf-8")) == {"api_id": 123, "api_hash": API_HASH}
+
+
+@pytest.mark.parametrize("api_id", ["²", "0", "2147483648"])
+def test_invalid_api_ids_are_rejected(api_id):
+    assert not config.valid_credentials(api_id, API_HASH)
+
+
+def test_interrupted_config_write_preserves_previous_file(data_dir, monkeypatch):
+    config.save_credentials(data_dir, 1, API_HASH)
+
+    def fail(_fd):
+        raise OSError("flush failed")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="flush failed"):
+        config.save_credentials(data_dir, 2, API_HASH)
+    assert config.load_config(prompt=False).api_id == 1
+    assert list(data_dir.iterdir()) == [data_dir / "config.json"]

@@ -1,3 +1,5 @@
+from io import BytesIO
+
 import pytest
 
 from uroboros.github import RAW, module_url, parse_repo, to_raw_url
@@ -79,6 +81,24 @@ def test_pin_falls_back_when_api_fails():
 
     # conftest подменяет resolve_commit ошибкой сети
     assert asyncio.run(github.pin(f"{RAW}/o/r/HEAD/mod.py")) is None
+
+
+def test_repository_listing_stops_reading_at_its_size_limit(monkeypatch):
+    from uroboros import github
+    from uroboros.errors import LoadError
+
+    read_sizes = []
+
+    class Response(BytesIO):
+        def read1(self, size=-1):
+            read_sizes.append(size)
+            return super().read1(size)
+
+    monkeypatch.setattr(github, "MAX_REPO_LIST", 100)
+    monkeypatch.setattr(github._opener, "open", lambda *args, **kwargs: Response(b" " * 1000))
+    with pytest.raises(LoadError, match="Список файлов репозитория слишком большой"):
+        github.list_modules("o/r")
+    assert read_sizes == [101]
 
 
 def test_manifest_hash_and_verify(monkeypatch):

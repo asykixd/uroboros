@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 import pytest
 from conftest import FakeMessage
@@ -32,7 +33,7 @@ def serve(monkeypatch, files):
 
 
 def approve_repo(loader):
-    """Connected, and one module from it was already confirmed: further ones install without asking."""
+    """Mark the repository as connected and previously reviewed."""
     loader.get_module("loader").db.set("repos", ["someone/mods"])
     loader.get_module("loader").db.set("approved_repos", ["someone/mods"])
 
@@ -88,6 +89,8 @@ def test_dlm_installs_dependency_chain(builtin_loader, monkeypatch):
         },
     )
     text = run_command(loader, ".dlm someone/mods/top")
+    confirm = "." + re.search(r"dlm --confirm [0-9a-f]{16}", text)[0]
+    text = run_command(loader, confirm)
     assert text.count("✅") == 3 and "Модуль Top загружен" in text
     assert list(loader.installed()) == ["base", "mid", "top"]  # dependencies first, base downloaded once
     assert downloads == [f"{raw}/top.py", f"{raw}/mid.py", f"{raw}/base.py"]
@@ -95,7 +98,7 @@ def test_dlm_installs_dependency_chain(builtin_loader, monkeypatch):
     # Already installed dependencies aren't downloaded again.
     asyncio.run(loader.uninstall("Top"))
     downloads.clear()
-    assert run_command(loader, ".dlm someone/mods/top").startswith("✅")
+    assert "dlm --confirm " in run_command(loader, ".dlm someone/mods/top")
     assert downloads == [f"{raw}/top.py"]
 
 
@@ -145,7 +148,7 @@ def test_untrusted_dependency_needs_confirmation(builtin_loader, monkeypatch):
     )
     text = run_command(loader, ".dlm someone/mods/top")
     assert text.startswith("🚨") and "Зависимостей: <code>1</code>" in text
-    assert f"🧩 <b>Зависимость</b> <code>{stranger}</code>" in text and "dlm -f someone/mods/top" in text
+    assert f"🧩 <b>Зависимость</b> <code>{stranger}</code>" in text and "dlm --confirm " in text
     assert loader.installed() == {}
 
     assert run_command(loader, ".dlm -f someone/mods/top").startswith("✅")
@@ -157,7 +160,7 @@ def test_first_module_from_repo_asks_even_with_dependencies(builtin_loader, monk
     loader.get_module("loader").db.set("repos", ["someone/mods"])
     serve(monkeypatch, {f"{RAW}/top.py": module("top", "someone/mods/base"), f"{RAW}/base.py": module("base")})
     text = run_command(loader, ".dlm someone/mods/top")
-    assert "Первый модуль из репозитория someone/mods" in text and "Зависимостей: <code>1</code>" in text
+    assert "версию из репозитория someone/mods" in text and "Зависимостей: <code>1</code>" in text
     assert loader.installed() == {}
     assert run_command(loader, ".dlm -f someone/mods/top").startswith("✅")
     assert loader.get_module("loader").db.get("approved_repos") == ["someone/mods"]

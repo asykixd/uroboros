@@ -98,6 +98,7 @@ def publish(
     recover(directory, db)
     root = _journal(directory)
     root.parent.mkdir(mode=0o700, exist_ok=True)
+    service_state.sync_directory(root.parent.parent)
     root.mkdir(mode=0o700)
     service_state.sync_directory(root.parent)
     token = secrets.token_hex(16)
@@ -117,7 +118,11 @@ def publish(
         for index, (address, contents) in enumerate(changes.items()):
             target = _target(directory, address)
             if contents is not None:
+                # The directory entries also have to survive a crash after the metadata commit.
                 target.parent.mkdir(parents=True, exist_ok=True)
+                service_state.sync_directory(directory.parent)
+                if target.parent != directory:
+                    service_state.sync_directory(directory)
                 (root / f"new-{index}").replace(target)
                 service_state.sync_directory(target.parent)
             elif target.parent.exists():

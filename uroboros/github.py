@@ -7,8 +7,10 @@ import hashlib
 import json
 import logging
 import re
+import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 from .errors import LoadError
 
@@ -20,12 +22,46 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MANIFEST = "manifest.json"
 MANIFEST_SIZE = 256 * 1024
 MAX_REPO_LIST = 2 * 1024 * 1024
+REQUEST_TIMEOUT = 30
 _NAME = r"[A-Za-z0-9_.-]+"
 
 _REPO_URL_RE = re.compile(rf"^(?:https?://)?(?:www\.)?github\.com/({_NAME})/({_NAME}?)(?:\.git)?/?$")
 _REPO_SHORT_RE = re.compile(rf"^({_NAME})/({_NAME})$")
 _FILE_URL_RE = re.compile(rf"^(?:https?://)?(?:www\.)?github\.com/({_NAME})/({_NAME})/(?:blob|raw)/([^/]+)/(.+)$")
 _FILE_SHORT_RE = re.compile(rf"^({_NAME})/({_NAME})/(.+)$")
+
+
+class _GitHubRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        destination = urlsplit(newurl)
+        if (
+            destination.scheme != "https"
+            or destination.hostname != urlsplit(req.full_url).hostname
+            or destination.port not in (None, 443)
+            or destination.username is not None
+            or destination.password is not None
+        ):
+            raise LoadError("GitHub перенаправил запрос за пределы исходного HTTPS-адреса")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_GitHubRedirect())
+
+
+def _read(request: urllib.request.Request, limit: int) -> bytes:
+    deadline = time.monotonic() + REQUEST_TIMEOUT
+    result = bytearray()
+    with _opener.open(request, timeout=REQUEST_TIMEOUT) as response:
+        while len(result) <= limit:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Истёк срок запроса к GitHub")
+            chunk = response.read1(min(64 * 1024, limit + 1 - len(result)))
+            if not chunk:
+                break
+            result.extend(chunk)
+    if time.monotonic() >= deadline:
+        raise TimeoutError("Истёк срок запроса к GitHub")
+    return bytes(result)
 
 
 def parse_repo(spec: str) -> str | None:
@@ -81,8 +117,7 @@ def resolve_commit(repo: str, ref: str) -> str:
         f"https://api.github.com/repos/{repo}/commits/{ref}",
         headers={"User-Agent": "Uroboros", "Accept": "application/vnd.github.sha"},
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        sha = response.read(100).decode().strip()
+    sha = _read(request, 100).decode().strip()
     if not SHA_RE.match(sha):
         raise ValueError(f"GitHub вернул не SHA: {sha[:50]}")
     return sha
@@ -101,7 +136,7 @@ async def pin(url: str) -> tuple[str, str] | None:
     if SHA_RE.match(ref):
         return url, ref
     try:
-        sha = await asyncio.to_thread(resolve_commit, repo, ref)
+        sha = await asyncio.wait_for(asyncio.to_thread(resolve_commit, repo, ref), REQUEST_TIMEOUT)
     except Exception as e:
         log.warning("Не удалось узнать коммит %s@%s: %s", repo, ref, e)
         return None
@@ -125,8 +160,7 @@ def fetch_manifest(repo: str, ref: str) -> bytes | None:
     """``manifest.json`` from the repo root at ``ref``; None if the repo has none (sync, call via to_thread)."""
     request = urllib.request.Request(f"{RAW}/{repo}/{ref}/{MANIFEST}", headers={"User-Agent": "Uroboros"})
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = response.read(MANIFEST_SIZE + 1)
+        data = _read(request, MANIFEST_SIZE)
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
@@ -162,7 +196,7 @@ async def manifest_hash(url: str) -> str | None:
         return None
     repo, ref, path = parts
     try:
-        data = await asyncio.to_thread(fetch_manifest, repo, ref)
+        data = await asyncio.wait_for(asyncio.to_thread(fetch_manifest, repo, ref), REQUEST_TIMEOUT)
         if data is None:
             return None
         hashes = parse_manifest(data)
@@ -186,8 +220,7 @@ def list_modules(repo: str) -> list[str]:
         f"https://api.github.com/repos/{repo}/contents/",
         headers={"User-Agent": "Uroboros", "Accept": "application/vnd.github+json"},
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        raw = response.read(MAX_REPO_LIST + 1)
+    raw = _read(request, MAX_REPO_LIST)
     if len(raw) > MAX_REPO_LIST:
         raise LoadError("Список файлов репозитория слишком большой")
     items = json.loads(raw)
