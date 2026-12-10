@@ -11,8 +11,9 @@ import pytest
 from conftest import FakeMessage
 from fake_inline import FakeMessage as InlineMessage
 from fake_inline import make_env, press
+from packaging.version import Version
 
-from uroboros import healthcheck, update_dependencies, updater
+from uroboros import __version__, healthcheck, update_dependencies, updater
 
 OLD_SHA, NEW_SHA = "a" * 40, "b" * 40
 
@@ -511,11 +512,14 @@ def test_check_pip_on_dev_follows_commits(pip_dev):
 
 def test_dev_command_on_pip(builtin_loader, pip_dev, monkeypatch):
     monkeypatch.delenv("UROBOROS_DOCKER", raising=False)
-    monkeypatch.setattr(updater, "official_installation", lambda: "uroboros-userbot==1.1.0.dev0")
-    monkeypatch.setattr(updater.importlib.metadata, "distribution", lambda name: SimpleNamespace(version="1.1.0.dev0"))
+    installed_version = str(Version(__version__))
+    monkeypatch.setattr(updater, "official_installation", lambda: f"uroboros-userbot=={installed_version}")
+    monkeypatch.setattr(
+        updater.importlib.metadata, "distribution", lambda name: SimpleNamespace(version=installed_version)
+    )
 
     def pack(dist, directory, limit):
-        wheel = directory / "uroboros_userbot-1.1.0.dev0-py3-none-any.whl"
+        wheel = directory / f"uroboros_userbot-{installed_version}-py3-none-any.whl"
         wheel.write_bytes(b"previous build")
         return wheel, limit
 
@@ -535,5 +539,5 @@ def test_dev_command_on_pip(builtin_loader, pip_dev, monkeypatch):
     system.restart = fake_restart
     message = FakeMessage(".dev on -f")
     asyncio.run(system.dev(message))
-    assert restarted and any(updater.archive_url(NEW_SHA) in call for call in pip_dev["calls"])
+    assert restarted and any(updater.archive_url(NEW_SHA) in call for call in pip_dev["calls"]), message.edits
     assert system.db.get("channel") == "beta"
