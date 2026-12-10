@@ -1,18 +1,35 @@
 import asyncio
+import hashlib
+import json
 import sys
+import zipfile
+from importlib.metadata import PathDistribution
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import FakeMessage
 from fake_inline import FakeMessage as InlineMessage
 from fake_inline import make_env, press
+from packaging.version import Version
 
-from uroboros import updater
+from uroboros import __version__, healthcheck, update_dependencies, updater
+
+OLD_SHA, NEW_SHA = "a" * 40, "b" * 40
+
+
+@pytest.fixture(autouse=True)
+def fake_git_journal(monkeypatch):
+    # The real checkout and pre-mutation journal are exercised in test_branch_switch.py.
+    monkeypatch.setattr(healthcheck, "prepare_git_install", lambda *args, **kwargs: None)
 
 
 class FakeGit:
     """Подмена git и pip: HEAD → target по шагам, ответы задаются в тесте."""
 
-    def __init__(self, *, head="aaa", target="bbb", tags="", pip=(0, ""), check=(0, ""), reset=(0, ""), diverged=False):
+    def __init__(
+        self, *, head=OLD_SHA, target=NEW_SHA, tags="", pip=(0, ""), check=(0, ""), reset=(0, ""), diverged=False
+    ):
         self.head, self.target, self.tags = head, target, tags
         self.answers = {"pip": pip, "-c": check}
         self.reset = reset
@@ -32,10 +49,19 @@ class FakeGit:
         cmd = args[0]
         if cmd == "fetch":
             return 0, ""
+        if cmd == "remote":
+            return 0, updater.RELEASE_REMOTE
+        if cmd == "hash-object":
+            return 0, self.target
         if cmd == "rev-parse":
             if args[1] == "--abbrev-ref":
                 return 0, "master"
+            if args[1] == "FETCH_HEAD^{commit}":
+                return 0, self.target if len(self.target) == 40 else "b" * 40
             return 0, self.head if args[1] == "HEAD" else self.target
+        if cmd == "ls-remote":
+            digest = self.target if len(self.target) == 40 else "b" * 40
+            return 0, "\n".join(f"{digest}\trefs/tags/{tag}" for tag in self.tags.split())
         if cmd == "tag":
             return 0, self.tags
         if cmd == "merge-base":
@@ -56,6 +82,8 @@ class FakeGit:
 @pytest.fixture
 def system(builtin_loader, monkeypatch):
     monkeypatch.setattr(updater, "is_git_checkout", lambda: True)
+    monkeypatch.setattr(healthcheck, "arm", lambda *args: None)
+    monkeypatch.setattr(update_dependencies, "installed", dict)
     monkeypatch.delenv("UROBOROS_DOCKER", raising=False)
     module = builtin_loader.get_module("system")
     module.restarted = False
@@ -83,7 +111,7 @@ def test_already_up_to_date(system, monkeypatch):
 def test_changelog_without_force(system, monkeypatch):
     fake = FakeGit()
     text = update(system, monkeypatch, fake, ".update")
-    assert "Доступно обновление" in text and "Первая правка" in text and "update -f" in text
+    assert "Доступно обновление" in text and "Первая правка" in text and "update --confirm " in text
     assert not fake.ran("merge") and not system.restarted
 
 
@@ -93,7 +121,7 @@ def test_pip_failure_rolls_back(system, monkeypatch):
     assert "Не удалось установить зависимости" in text and "Rust compiler" in text
     assert "Вернул прежнюю версию" in text
     reset = next(c for c in fake.calls if "reset" in c)
-    assert reset[-2:] == ("--keep", "aaa")
+    assert reset[-2:] == ("--keep", OLD_SHA)
     assert not fake.ran("-c") and not system.restarted
 
 
@@ -115,7 +143,23 @@ def test_failed_rollback_is_reported(system, monkeypatch):
 def test_successful_update_restarts(system, monkeypatch):
     fake = FakeGit()
     update(system, monkeypatch, fake)
-    assert system.restarted and fake.ran("merge")[0][-2:] == ("--ff-only", "bbb")
+    assert system.restarted and fake.ran("merge")[0][-2:] == ("--ff-only", NEW_SHA)
+
+
+def test_update_cannot_restart_without_a_rollback_marker(system, monkeypatch):
+    undone = []
+
+    def fail_arm(*args):
+        raise OSError("disk full")
+
+    async def undo_install(data_dir, target):
+        undone.append(target.ref)
+        return True, ""
+
+    monkeypatch.setattr(healthcheck, "arm", fail_arm)
+    monkeypatch.setattr(healthcheck, "undo_install", undo_install)
+    assert "Вернул прежнюю версию" in update(system, monkeypatch, FakeGit())
+    assert not system.restarted and undone == [OLD_SHA]
 
 
 def test_diverged_is_reported(system, monkeypatch):
@@ -129,7 +173,80 @@ def test_stable_channel_uses_latest_tag(system, monkeypatch):
     fake = FakeGit(tags="v0.1.0b1 v0.3.0-dev v0.10.0-dev v0.3.0 junk")
     assert "stable" in run(".update channel stable")
     assert "v0.10.0-dev" in run(".update")
+    assert updater.RELEASE_REMOTE in fake.ran("ls-remote")[0]
+    assert not fake.ran("tag")
     assert "❌" in run(".update channel nightly")
+
+
+def test_stable_channel_rejects_tag_that_changed_before_fetch(monkeypatch):
+    fake = FakeGit(tags="v1.0.0")
+    original = fake.git
+
+    def changed(args):
+        if args == ("rev-parse", "FETCH_HEAD^{commit}"):
+            return 0, "c" * 40
+        return original(args)
+
+    fake.git = changed
+    monkeypatch.setattr(updater, "run_process", fake)
+    with pytest.raises(updater.UpdateError, match="изменился"):
+        asyncio.run(updater.check("stable"))
+
+
+def test_stable_git_install_checks_manifest_before_merge(tmp_path, monkeypatch):
+    fake = FakeGit(tags="v1.2.0", target="b" * 40)
+    monkeypatch.setattr(updater, "run_process", fake)
+    monkeypatch.setattr(update_dependencies, "installed", dict)
+    lock = b"qrcode==8.2\n"
+    manifest = {
+        "schema": 1,
+        "repository": updater.GITHUB_REPO,
+        "tag": "v1.2.0",
+        "version": "1.2.0",
+        "commit": "c" * 40,
+        "sha256": {"constraints.txt": hashlib.sha256(lock).hexdigest()},
+    }
+
+    def fetch(url, limit, hosts):
+        assert url.startswith(f"{updater.RELEASE_REMOTE}/releases/download/v1.2.0/")
+        return json.dumps(manifest).encode() if url.endswith("/release.json") else lock
+
+    monkeypatch.setattr(updater, "_release_fetch", fetch)
+    update = asyncio.run(updater.check("stable"))
+    with pytest.raises(updater.UpdateError, match="fetched commit"):
+        asyncio.run(updater.install(update, data_dir=tmp_path))
+    assert not fake.ran("merge") and not fake.ran("pip")
+
+    manifest["commit"] = update.sha
+    lock = b"changed\n"
+    with pytest.raises(updater.UpdateError, match="downloaded constraints"):
+        asyncio.run(updater.install(update, data_dir=tmp_path))
+    assert not fake.ran("merge") and not fake.ran("pip")
+
+    manifest["sha256"]["constraints.txt"] = hashlib.sha256(lock).hexdigest()
+
+    async def wrong_blob(*args):
+        if "hash-object" in args:
+            return 0, "d" * 40
+        return await fake(*args)
+
+    monkeypatch.setattr(updater, "run_process", wrong_blob)
+    with pytest.raises(updater.UpdateError, match="не совпадает с коммитом"):
+        asyncio.run(updater.install(update, data_dir=tmp_path))
+    assert not fake.ran("merge") and not fake.ran("pip")
+
+    lock = b"qrcode==8.2\n"
+    manifest["sha256"]["constraints.txt"] = hashlib.sha256(lock).hexdigest()
+
+    async def verify(*args):
+        if "--constraint" in args:
+            path = Path(args[args.index("--constraint") + 1])
+            assert path.read_bytes() == lock
+        return await fake(*args)
+
+    monkeypatch.setattr(updater, "run_process", verify)
+    asyncio.run(updater.install(update, data_dir=tmp_path))
+    assert fake.ran("merge") and fake.ran("--constraint")
 
 
 def test_tag_order():
@@ -169,6 +286,8 @@ def test_daily_notification(system, monkeypatch):
 def test_inline_confirmation(tmp_path, monkeypatch):
     env = make_env(tmp_path, builtins=True)
     monkeypatch.setattr(updater, "is_git_checkout", lambda: True)
+    monkeypatch.setattr(healthcheck, "arm", lambda *args: None)
+    monkeypatch.setattr(update_dependencies, "installed", dict)
     monkeypatch.delenv("UROBOROS_DOCKER", raising=False)
     fake = FakeGit()
     monkeypatch.setattr(updater, "run_process", fake)
@@ -214,6 +333,58 @@ def test_check_pip(pip_install):
     assert asyncio.run(updater.check_pip("stable", "1.2.0")) is None
 
 
+def test_pip_release_requires_matching_manifest_pypi_and_bytes(tmp_path, monkeypatch):
+    resource = "uroboros_userbot-1.2.0-py3-none-any.whl"
+    wheel = b"verified test bytes"
+    constraints = b"qrcode==8.2\n"
+    digest = hashlib.sha256(wheel).hexdigest()
+    commit = "a" * 40
+    manifest = {
+        "schema": 1,
+        "repository": updater.GITHUB_REPO,
+        "tag": "v1.2.0",
+        "version": "1.2.0",
+        "commit": commit,
+        "sha256": {resource: digest, "constraints.txt": hashlib.sha256(constraints).hexdigest()},
+    }
+    url = f"https://files.pythonhosted.org/packages/{resource}"
+    response = {"urls": [{"url": url, "filename": resource, "digests": {"sha256": digest}}]}
+    commit_constraints = constraints
+
+    def fetch(name, limit, hosts):
+        if name.endswith("/release.json"):
+            return json.dumps(manifest).encode()
+        if name.endswith("/json"):
+            return json.dumps(response).encode()
+        if name.startswith(updater.github.RAW):
+            assert f"/{commit}/" in name
+            return commit_constraints
+        if name.endswith("/constraints.txt"):
+            return constraints
+        assert name == url
+        return wheel
+
+    def resolve(repo, tag):
+        assert repo == updater.GITHUB_REPO and tag == "refs/tags/v1.2.0"
+        return commit
+
+    monkeypatch.setattr(updater, "_release_fetch", fetch)
+    monkeypatch.setattr(updater.github, "resolve_commit", resolve)
+    spec = "uroboros-userbot==1.2.0"
+    command = updater._prepare_pip_release(spec, tmp_path)
+    assert command[-3:] == ("--constraint", str(tmp_path / "constraints.txt"), str(tmp_path / resource))
+    assert (tmp_path / resource).read_bytes() == wheel
+    assert (tmp_path / "constraints.txt").read_bytes() == constraints
+
+    commit_constraints = b"qrcode==8.1\n"
+    with pytest.raises(updater.UpdateError, match="differ from the official commit"):
+        updater._prepare_pip_release(spec, tmp_path)
+
+    wheel = b"modified file"
+    with pytest.raises(updater.UpdateError, match="downloaded bytes"):
+        updater._prepare_pip_release(spec, tmp_path)
+
+
 def test_install_pip_rolls_back(pip_install, monkeypatch):
     calls = []
 
@@ -240,9 +411,6 @@ def test_update_command_from_pypi(builtin_loader, pip_install, monkeypatch):
     message = FakeMessage(".dev")
     asyncio.run(system.dev(message))
     assert "<code>master</code>" in message.edits[-1]
-
-
-OLD_SHA, NEW_SHA = "a" * 40, "b" * 40
 
 
 @pytest.fixture
@@ -277,6 +445,35 @@ def test_pip_branch_from_direct_url(pip_dev):
     assert updater.pip_branch() == "dev" and updater.pip_commit() == OLD_SHA
     pip_dev["url"] = "https://example.com/archive/" + OLD_SHA + ".zip"
     assert updater.pip_commit() is None
+
+
+def test_rollback_wheel_captures_installed_archive_without_network(tmp_path, monkeypatch):
+    site = tmp_path / "installed"
+    info = site / "uroboros_userbot-1.1.0.dev0.dist-info"
+    info.mkdir(parents=True)
+    (site / "uroboros.py").write_bytes(b"# bytes from the running installation\n")
+    (info / "METADATA").write_text("Name: uroboros-userbot\nVersion: 1.1.0.dev0\n", "ascii")
+    (info / "WHEEL").write_text("Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n", "ascii")
+    origin = updater.archive_url(OLD_SHA)
+    (info / "direct_url.json").write_text(json.dumps({"url": origin}), "ascii")
+    (info / "RECORD").write_text(
+        "uroboros.py,,\n" + "".join(f"{info.name}/{name},,\n" for name in ("METADATA", "WHEEL", "direct_url.json")),
+        "ascii",
+    )
+    monkeypatch.setattr(updater, "distribution", lambda: updater.DIST_NAME)
+    monkeypatch.setattr(updater.importlib.metadata, "distribution", lambda name: PathDistribution(info))
+    data = tmp_path / "data"
+    data.mkdir()
+    rollback = updater._prepare_wheel(data, "1.1.0-dev")
+    assert rollback.ref == origin
+    with zipfile.ZipFile(updater.rollback_wheel(data, rollback)) as wheel:
+        assert wheel.read("uroboros.py") == b"# bytes from the running installation\n"
+        assert f"{info.name}/direct_url.json" not in wheel.namelist()
+    with pytest.raises(updater.UpdateError, match="версия Uroboros изменилась"):
+        updater._prepare_wheel(data, "1.0.0")
+
+    (info / "direct_url.json").write_text('{"url": 123}', "ascii")
+    assert updater.official_installation() is None
 
 
 def test_pip_switch_to_dev_and_back(pip_dev):
@@ -315,6 +512,24 @@ def test_check_pip_on_dev_follows_commits(pip_dev):
 
 def test_dev_command_on_pip(builtin_loader, pip_dev, monkeypatch):
     monkeypatch.delenv("UROBOROS_DOCKER", raising=False)
+    installed_version = str(Version(__version__))
+    monkeypatch.setattr(updater, "official_installation", lambda: f"uroboros-userbot=={installed_version}")
+    monkeypatch.setattr(
+        updater.importlib.metadata, "distribution", lambda name: SimpleNamespace(version=installed_version)
+    )
+
+    def pack(dist, directory, limit):
+        wheel = directory / f"uroboros_userbot-{installed_version}-py3-none-any.whl"
+        wheel.write_bytes(b"previous build")
+        return wheel, limit
+
+    monkeypatch.setattr(update_dependencies, "pack_installed_wheel", pack)
+
+    async def prepare_dependencies(data_dir):
+        assert data_dir == builtin_loader.modules_dir.parent
+        return ""
+
+    monkeypatch.setattr(updater, "_prepare_dependencies", prepare_dependencies)
     system = builtin_loader.get_module("system")
     restarted = []
 
@@ -324,5 +539,5 @@ def test_dev_command_on_pip(builtin_loader, pip_dev, monkeypatch):
     system.restart = fake_restart
     message = FakeMessage(".dev on -f")
     asyncio.run(system.dev(message))
-    assert restarted and any(updater.archive_url(NEW_SHA) in call for call in pip_dev["calls"])
+    assert restarted and any(updater.archive_url(NEW_SHA) in call for call in pip_dev["calls"]), message.edits
     assert system.db.get("channel") == "beta"

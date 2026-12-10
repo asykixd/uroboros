@@ -44,13 +44,14 @@
 Linux, VPS, Termux, macOS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/asykixd/uroboros/master/install.sh | sh
+git clone https://github.com/asykixd/uroboros "$HOME/uroboros"
+sh "$HOME/uroboros/install.sh"
 ```
 
 Or `pip install uroboros-userbot`. Docker, systemd, Termux autostart and Windows: see
 [install docs](https://asykixd.github.io/uroboros/install/).
 
-On first run Uroboros prints a link to a web login panel: enter `api_id`/`api_hash` from
+On first run, open the one-time link in `data/.service/login-url.txt`. Enter `api_id` and `api_hash` from
 [my.telegram.org/apps](https://my.telegram.org/apps), phone, code and 2FA password, or scan a QR code. The panel
 shuts down after login, and Uroboros creates its inline bot via @BotFather. Console login: `--cli`.
 
@@ -71,6 +72,9 @@ shuts down after login, and Uroboros creates its inline bot via @BotFather. Cons
 | 🔐 `.security` | access, command permissions, flood and module protection |
 | 💾 `.backup`, ♻️ `.restore` | backup and restore |
 | ℹ️ `.info`, 📡 `.ping`, 📝 `.logs` | bot status |
+| 🩺 `.doctor` | what failed to load and why, inline bot state, edited files, frozen modules |
+| 📊 `.stats [module]` | command calls and timings, errors, flood protection hits since start |
+| 🌐 `.lang ru \| en` | bot interface language (Russian by default) |
 
 Full list with access levels: [command reference](https://asykixd.github.io/uroboros/commands/).
 

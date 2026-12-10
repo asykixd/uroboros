@@ -257,6 +257,7 @@ class HikkaInline:
                 sanitise_text(text),
                 convert_markup(reply_markup),
                 stem=self._inline._stem,
+                owner=self._inline._module,
                 photo=photo or gif,
                 always_allow=always_allow or (),
                 public=disable_security,
@@ -282,6 +283,7 @@ class HikkaInline:
                 list(strings),
                 buttons=convert_markup(custom_buttons),
                 stem=self._inline._stem,
+                owner=self._inline._module,
                 always_allow=always_allow or (),
             )
         except InlineError as e:
@@ -318,6 +320,7 @@ class HikkaInline:
                 caption,
                 buttons=convert_markup(custom_buttons),
                 stem=self._inline._stem,
+                owner=self._inline._module,
                 always_allow=always_allow or (),
             )
         except InlineError as e:

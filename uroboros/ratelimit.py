@@ -11,8 +11,8 @@ import contextlib
 import contextvars
 import logging
 import time
-from collections import deque
-from collections.abc import Iterator
+from collections import Counter, deque
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from .errors import LoadError
@@ -53,7 +53,9 @@ class RateLimiter:
         self.clock = clock
         self._requests: dict[str, deque[float]] = {}
         self.frozen: dict[str, float] = {}  # имя модуля → до какого момента (по clock)
-        self.on_freeze = None  # async-функция(name, seconds): уведомить пользователя
+        self.hits: Counter[str] = Counter()  # module → freezes and requests rejected while frozen (.stats)
+        # async-функция(name, seconds): уведомить пользователя
+        self.on_freeze: Callable[[str, Any], object] | None = None
 
     @property
     def settings(self) -> dict[str, Any]:
@@ -87,6 +89,7 @@ class RateLimiter:
         name = module.name
         left = self.frozen_for(name)
         if left:
+            self.hits[name] += 1
             raise ModuleFrozen(f"Модуль {name} заморожен за флуд запросами ещё на {format_seconds(left)}")
 
         now = self.clock()
@@ -99,6 +102,7 @@ class RateLimiter:
 
         requests.clear()
         self.frozen[name] = now + settings["freeze"]
+        self.hits[name] += 1
         log.warning(
             "Модуль %s заморожен на %d с: больше %d запросов за %d с",
             name,

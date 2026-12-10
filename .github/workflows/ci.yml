@@ -5,18 +5,55 @@ on:
     branches: [master, dev]
     tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "23 5 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  PIP_CONSTRAINT: .github/constraints.txt
 
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
-      - run: pip install ruff
+          cache: pip
+          cache-dependency-path: .github/constraints.txt
+      - run: python -m pip install setuptools
+      - run: python -m pip install --no-build-isolation -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
+      - run: mypy
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install setuptools
+      - run: python -m pip install --no-build-isolation . pip-audit
+      - run: python -m pip_audit
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: .github/constraints.txt
+      - run: python -m pip install setuptools
+      - run: python -m pip install --no-build-isolation -e ".[dev]"
+      # Fails below tool.coverage.report.fail_under in pyproject.toml.
+      - run: python -m pytest -q --cov --cov-report=term-missing
 
   test:
     runs-on: ${{ matrix.os }}
@@ -26,10 +63,66 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-      - run: pip install -e ".[dev]"
+          cache-dependency-path: .github/constraints.txt
+      - run: python -m pip install setuptools
+      - run: python -m pip install --no-build-isolation -e ".[dev]"
+      - run: python -m pytest -q
+
+  extension-worker:
+    runs-on: ubuntu-latest
+    env:
+      UROBOROS_TEST_DOCKER: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: .github/constraints.txt
+      - run: python -m pip install setuptools
+      - run: python -m pip install --no-build-isolation -e ".[dev]"
+      - run: docker build --target worker --tag uroboros-worker:local .
+      - run: python -m pytest -q tests/test_worker.py
+
+  minimum-dependencies:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PIP_CONSTRAINT: .github/minimum.txt
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: .github/minimum.txt
+      - run: python -m pip install "setuptools>=77"
+      - run: python -m pip install --no-build-isolation -e ".[dev]"
+      - run: python -m pip check
+      - run: python -m pytest -q
+
+  latest-dependencies:
+    if: github.event_name == 'schedule'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PIP_CONSTRAINT: ""
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pip check
       - run: python -m pytest -q

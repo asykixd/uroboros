@@ -11,7 +11,8 @@ from uroboros.inline import Inline
 @pytest.fixture
 def env(tmp_path):
     env = make_env(tmp_path)
-    module = SimpleNamespace(_stem="hikkamod", name="HikkaMod")
+    source = "from uroboros import Module\nclass HikkaMod(Module):\n    pass\n"
+    (module,) = asyncio.run(env.loader.load_source(source, origin="file:hikkamod.py", stem="hikkamod"))
     env.hikka = ia.HikkaInline(Inline(env.loader, module))
     yield env
     env.db.close()

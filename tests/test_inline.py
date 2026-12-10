@@ -9,9 +9,19 @@ from uroboros import inline as inline_pkg
 from uroboros.database import Database
 from uroboros.errors import InlineError
 from uroboros.inline import botfather
-from uroboros.inline.manager import FOREIGN, INPUT_MARKER, OWNER, STALE, TOKEN_ENV, InlineManager, TokenRejected
+from uroboros.inline.manager import (
+    FOREIGN,
+    INPUT_MARKER,
+    OWNER,
+    STALE,
+    TOKEN_ENV,
+    UNIT_TTL,
+    InlineManager,
+    TokenRejected,
+)
 from uroboros.inline.types import normalize_buttons
 from uroboros.loader import Loader
+from uroboros.ratelimit import current_module
 
 
 @pytest.fixture
@@ -19,6 +29,28 @@ def env(tmp_path):
     env = make_env(tmp_path)
     yield env
     env.db.close()
+
+
+def test_confirmation_is_bound_to_initiator_and_consumed_before_callback(tmp_path):
+    env = make_env(tmp_path, builtins=True)
+    env.loader.security.add("owner", STRANGER_ID)
+    calls = []
+
+    async def apply(call):
+        calls.append(call.from_user.id)
+
+    async def scenario():
+        message = FakeMessage()
+        owner = env.loader.get_module("System").inline
+        button = owner._confirm_button(message, "Подтвердить", apply)
+        form = await owner.form(message, "Изменить?", button)
+        key = form.unit.keys[0]
+        for user_id in (STRANGER_ID, OWNER_ID, OWNER_ID):
+            query = SimpleNamespace(id="q", data=key, from_user=user(user_id), inline_message_id=form.inline_message_id)
+            await env.manager._on_callback(query)
+        assert calls == [OWNER_ID]
+
+    asyncio.run(scenario())
 
 
 def test_form_sends_and_calls_callback(env):
@@ -114,6 +146,30 @@ def test_confirm(env):
     press(env.manager, "Удалить")
     press(env.manager, "✅ Да")
     assert calls == ["removed"] and env.bot.edits()[-1]["text"] == "Удалено"
+
+
+def test_confirmation_cannot_be_reissued_by_editing_the_text(env):
+    calls = []
+
+    async def apply(call):
+        calls.append(True)
+        await call.edit("Готово")
+
+    async def scenario():
+        form = await env.manager.form(
+            FakeMessage(),
+            "x",
+            {"text": "Подтвердить", "callback": apply, "_deadline": float("inf"), "_initiator": OWNER_ID},
+        )
+        key = form.unit.keys[0]
+        query = SimpleNamespace(id="q", data=key, from_user=user(), inline_message_id=form.inline_message_id)
+        await env.manager._on_callback(query)
+        markup = env.bot.edits()[-1]["reply_markup"]
+        assert markup is None
+        await env.manager._on_callback(query)
+        assert calls == [True]
+
+    asyncio.run(scenario())
 
 
 def test_close_deletes_message(env):
@@ -236,6 +292,60 @@ def test_module_api_and_unload(env):
     assert env.loader.inline_handlers == {} and env.loader.callback_handlers == []
     asyncio.run(env.manager._on_callback(data_query))
     assert env.bot.answers()[-1] == (STALE, False)
+
+
+def test_callback_data_presses_do_not_pile_up_units(env):
+    asyncio.run(env.loader.install(MODULE, "file:buttons.py"))
+    before = len(env.manager._units)
+    chat = SimpleNamespace(id=OWNER_ID)
+    message = SimpleNamespace(chat=chat, message_id=7, html_text="x")
+    for _ in range(3):
+        query = SimpleNamespace(id="cb", data="demo:1", from_user=user(), inline_message_id=None, message=message)
+        asyncio.run(env.manager._on_callback(query))
+    stranger = SimpleNamespace(id="cb", data="demo:1", from_user=user(999), inline_message_id="im-s", message=None)
+    asyncio.run(env.manager._on_callback(stranger))
+    assert len(env.manager._units) == before + 1 and env.bot.answers()[-1] == (FOREIGN, True)
+
+
+def test_raw_callback_routes_each_handler_in_its_own_module_context(env):
+    source = """
+from uroboros import Module, callback_handler
+
+class First(Module):
+    @callback_handler("shared:")
+    async def record(self, call):
+        self.observed = self.context()
+
+class Second(First):
+    pass
+"""
+
+    async def scenario():
+        instances = await env.loader.install(source, "file:shared.py")
+        for inst in instances:
+            inst.context = current_module.get
+        query = SimpleNamespace(id="q", data="shared:1", from_user=user(), inline_message_id="im-shared")
+        await env.manager._on_callback(query)
+        assert [inst.observed for inst in instances] == instances
+
+    asyncio.run(scenario())
+
+
+def test_form_data_button_expires_with_its_form(env):
+    async def scenario():
+        (inst,) = await env.loader.install(MODULE, "file:buttons.py")
+        await inst.buttons(FakeMessage())
+        form = next(iter(env.manager._units.values()))
+        key = form.keys[-1]
+        query = SimpleNamespace(id="q", data=key, from_user=user(), inline_message_id=form.inline_message_id)
+        await env.manager._on_callback(query)
+        assert inst.pressed == ["demo:1"]
+        form.created -= UNIT_TTL
+        await env.manager._on_callback(query)
+        assert inst.pressed == ["demo:1"]
+        assert env.bot.answers()[-1] == (STALE, False)
+
+    asyncio.run(scenario())
 
 
 def test_inline_handler_name_conflict(env):
@@ -386,6 +496,25 @@ def test_start_recreates_revoked_bot(monkeypatch):
     manager.db.set(OWNER, "token", "old-token")
     asyncio.run(manager.start())
     assert started == ["new-token"] and manager.db.get(OWNER, "token") == "new-token"
+
+
+def test_start_does_not_retry_refused_creation(monkeypatch):
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
+    manager, started = start_env(monkeypatch, {"new-token"})
+    calls = []
+
+    async def refuse(client):
+        calls.append(client)
+        raise InlineError("@BotFather ответил неожиданно: Sorry, you can't add more than 20 bots.")
+
+    monkeypatch.setattr(botfather, "create_bot", refuse)
+    asyncio.run(manager.start())
+    asyncio.run(manager.start())
+    assert len(calls) == 1 and "20 bots" in manager.error and ".inlinebot new" in manager.error
+
+    monkeypatch.setattr(botfather, "create_bot", lambda client: asyncio.sleep(0, "new-token"))
+    asyncio.run(manager.create_bot())
+    assert started == ["new-token"] and manager.db.get(OWNER, "create_failed") is None
 
 
 def test_start_keeps_env_token(monkeypatch):

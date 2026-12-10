@@ -19,6 +19,7 @@ SECURITY_OWNER = "uroboros.security"
 LEVELS = ("owner", "sudo", "support", "everyone")
 GROUPS = ("owner", "sudo", "support")
 DEFAULT_LEVEL = "sudo"
+OWNER_COMMANDS = frozenset({"restore", "update", "dev", "dlm", "lm", "uplm", "ulm", "reload", "inlinebot", "e", "t"})
 
 LEVEL_NAMES = {
     "owner": "владельцы",
@@ -75,6 +76,8 @@ class Security:
         return self.db.get(SECURITY_OWNER, "commands", {})
 
     def required(self, command: Command) -> str:
+        if command.name in OWNER_COMMANDS and getattr(command.module, "is_builtin", False):
+            return "owner"
         return self.overrides().get(command.name, command.info.access)
 
     def set_required(self, name: str, level: str | None) -> None:

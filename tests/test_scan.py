@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 import pytest
 from conftest import FakeMessage
@@ -43,6 +44,13 @@ def test_safe_module_has_no_findings():
         ("self.loader.security.owner = 1", "права доступа"),
         ("db.get('uroboros.inline', 'token')", "токен бота"),
         ("await client.log_out()", "выходит из аккаунта"),
+        ("self.db.raw.set('uroboros.loader', 'trusted', [])", "доверенные модули"),
+        ("self.db.raw.get('uroboros.main', 'prefix')", "системные настройки"),
+        ("self.loader.guard.set_trusted('x', True)", "снимает с модулей защиту"),
+        ("import uroboros.guard", "отключает защиту"),
+        ("vars(self.client)['_uroboros_session']", "ключ авторизации"),
+        ("getattr(s, 'auth_key')", "ключ авторизации"),
+        ("self.client._sender.auth_key", "ключ авторизации"),
     ],
 )
 def test_dangerous(code, text):
@@ -105,7 +113,7 @@ def test_dlm_from_trusted_repo_still_asks_for_dangerous(builtin_loader, monkeypa
     loader.get_module("loader").db.set("repos", ["someone/mods"])
     text = run_command(loader, ".dlm someone/mods/demo")
     assert text.startswith("🚨 <b>Модуль может навредить аккаунту") and "выгружает сессию" in text
-    assert "dlm -f someone/mods/demo" in text and loader.get_module("demo") is None
+    assert "dlm --confirm " in text and loader.get_module("demo") is None
 
     text = run_command(loader, ".dlm -f someone/mods/demo")
     assert text.startswith("✅") and "🚨 <b>Опасное</b>" in text
@@ -121,7 +129,7 @@ def test_uplm_skips_dangerous_update(builtin_loader, monkeypatch):
     monkeypatch.setattr(download, "download", fake_download)
     text = run_command(loader, ".uplm demo")
     assert text.startswith("🚨 <b>В обновлениях модулей опасный код") and "выгружает сессию" in text
-    assert "uplm -f demo" in text and "save" not in (loader.modules_dir / "demo.py").read_text(encoding="utf-8")
+    assert "uplm --confirm " in text and "save" not in (loader.modules_dir / "demo.py").read_text(encoding="utf-8")
 
     assert "обновлён" in run_command(loader, ".uplm -f demo")
     assert "save" in (loader.modules_dir / "demo.py").read_text(encoding="utf-8")
@@ -136,8 +144,8 @@ def test_restore_refuses_dangerous_modules(builtin_loader):
         class file:
             size = len(data)
 
-        async def download_media(self, _):
-            return data
+        async def download_media(self, file):
+            file.write(data)
 
     restarted = []
 
@@ -149,7 +157,8 @@ def test_restore_refuses_dangerous_modules(builtin_loader):
     assert text.startswith("🚨") and "<b>demo</b>: выгружает сессию" in text and "restore -f" in text
     assert restarted == []
 
-    assert run_command(loader, ".restore -f", Reply()).startswith("✅")
+    confirm = re.search(r"restore -f [0-9a-f]{16}", text)[0]
+    assert run_command(loader, "." + confirm, Reply()).startswith("✅")
     assert len(restarted) == 1
 
 
@@ -160,16 +169,20 @@ def test_tampered_module_file(builtin_loader, caplog):
 
     path.write_text(SAFE.replace("pass", "return 1"), encoding="utf-8")
     asyncio.run(loader.reload_all())
-    assert loader.get_module("demo") is not None and "изменён не через Uroboros" in caplog.text
+    assert loader.get_module("demo") is None and "изменён не через Uroboros" in caplog.text
 
     path.write_text(STEALER, encoding="utf-8")
     asyncio.run(loader.reload_all())
-    assert loader.get_module("demo") is None and "опасный код" in caplog.text
+    assert loader.get_module("demo") is None and "изменён не через Uroboros" in caplog.text
 
     # Переустановка через Uroboros — новый хеш, модуль снова грузится.
     asyncio.run(loader.install(STEALER, "https://example.com/demo.py", force=True))
     asyncio.run(loader.reload_all())
     assert loader.get_module("demo") is not None
+    loader.db.delete("uroboros.loader", "hashes")
+    asyncio.run(loader.reload_all())
+    assert loader.get_module("demo") is None
+    assert "нет одобренного SHA-256" in loader.failures["demo"]
 
 
 def test_permissions_compared_with_code():

@@ -10,3 +10,6 @@ site/
 htmlcov/
 .DS_Store
 ROADMAP.md
+graphify-out/
+debug.log
+roadmap.md

@@ -8,6 +8,8 @@ Install your module: send the file to any chat and reply to it with `.lm`, or us
 
 ## Minimal module
 
+This example uses the HTML reply and formatting API in compatibility mode. See the isolated version below.
+
 ```python
 from uroboros import Module, command, utils
 
@@ -25,6 +27,26 @@ class Hello(Module):
 The module name is the class name (or the `name` attribute). All classes in one file are installed, updated and
 removed together.
 
+## Isolated native commands
+
+Use one `Module` class and declare the reply capability if the command needs to answer.
+
+```python
+# meta broker: reply
+from uroboros import Module, command, utils
+
+
+class Hello(Module):
+    @command("hello")
+    async def hello(self, message):
+        name = utils.get_args_raw(message) or "world"
+        await message.reply(f"Hello, {name}!")
+```
+
+The command receives its text and message flags. `self.get` and `self.set` store the module's own JSON
+values. Replies go through the host as plain text. The larger API described below is available in
+compatibility mode. See [worker setup](install.md#isolated-extensions).
+
 ## File header
 
 Comments at the top of the file are read before the code runs:
@@ -35,14 +57,16 @@ Comments at the top of the file are read before the code runs:
 # meta permissions: network, files
 # requires_uroboros: 0.2
 # requires: requests pillow
+# requires_module: owner/repo/base
 ```
 
 | Line | Effect |
 |---|---|
 | `# meta <key>: <value>` | metadata; `developer` and `version` show in `.help module` |
-| `# meta permissions: network, files` | what the module needs: `network`, `files`, `env` (environment variables), `processes` (shell commands), `exec` (executing code from strings), or `none`. Shown before install; undeclared usage triggers a warning |
+| `# meta permissions: network, files` | what the module needs: `network`, `files`, `env` (environment variables), `processes` (shell commands), `exec` (executing code from strings), or `none`. Shown before install; undeclared usage triggers a warning. At runtime undeclared `network`, `files` and `processes` are blocked ([details](security.md#declared-permissions)). Without the header nothing is limited. `# permissions:` works too |
 | `# requires_uroboros: 0.2` | minimum core version. On older versions the module won't load and the user is told to update |
-| `# requires: package ...` | pip packages, installed only if an import fails, one attempt |
+| `# requires: package ...` | Python packages checked against installed versions before the module runs |
+| `# requires_module: owner/repo/name ...` | other modules this one needs (`owner/repo/path` or an https URL). `.dlm` and `.lm` download the missing ones and install them first, with the same scan and confirmation rules; a cycle is an error. Matching ignores the GitHub branch or commit |
 
 ## Lifecycle
 
@@ -200,6 +224,23 @@ self.strings["done"]                    # raw template
 
 Templates may contain markup; substituted values are escaped. Wrap ready-made HTML in `utils.Html(...)`.
 
+### Translations
+
+The bot language is set with `.lang` (`ru` by default, or `en`). As in Hikka, `strings_<lang>` is put on top of
+`strings` for the current language; missing keys fall back to `strings`. `self.strings` is re-resolved when the
+language changes, so look strings up when you answer instead of caching them.
+
+```python
+strings = {"done": "✅ Done: <b>{name}</b>"}           # base, usually English
+strings_ru = {
+    "done": "✅ Готово: <b>{name}</b>",
+    "_cls_doc": "Описание модуля для .help",           # instead of the class docstring
+    "_cmd_doc_hello": "[имя] — поздороваться",          # instead of the hello command docstring
+}
+```
+
+`_cfg_doc_<key>` translates a setting description in `.cfg`. `utils.get_language(self.db.raw)` returns the current language code; `utils.LANGUAGES` lists the supported ones.
+
 ## Libraries
 
 Share code between modules with a library:
@@ -226,12 +267,16 @@ async def on_load(self):
   functions works).
 - A library is loaded once and shared. It's unloaded with the last module that imported it.
 - Source is cached on disk, so restarts don't need the network. `import_lib(url, reload=True)` re-downloads.
+- GitHub libraries are fetched by commit SHA, like modules. `.uplm` also checks cached libraries: it shows
+  each library's diff and, after confirmation, reloads the modules that use it.
 - A library has `self.client`, `self.loader` and its own `self.db`.
+- Library source is scanned on every load. A library with dangerous code loads only for a trusted module.
 
 ## Inline bot
 
 An aiogram 3 bot runs alongside the userbot. On first run Uroboros creates it via @BotFather and enables inline
-mode. Use your own with `.inlinebot <token>` or `UROBOROS_BOT_TOKEN`. Modules use it to show messages with buttons.
+mode. If @BotFather refuses (for example, the account already has 20 bots), Uroboros doesn't retry on
+every start. Run `.inlinebot new` or set `UROBOROS_BOT_TOKEN` on the host to use your own bot. Modules use it to show messages with buttons.
 
 ```python
 @command("counter")
@@ -332,6 +377,7 @@ async def vote(self, call):
 | `card(title, body=None, hint=None, expandable=False)` | card reply: title, quoted body (string or list), 💡 hint |
 | `Html(text)` | marks text as ready HTML for `escape_html` and `strings` |
 | `get_prefix(db)` | current command prefix (`get_prefix(self.db.raw)`) |
+| `get_language(db)` | current bot language, `ru` or `en` (`get_language(self.db.raw)`) |
 | `format_duration(seconds)` | `3 д 04:05:06` |
 
 ## Reply style
@@ -386,6 +432,17 @@ GitHub modules are fetched by commit SHA; the confirmation and `.uplm` show whic
 module's diff and updates only after confirmation. Installed files are hash-protected: if a file changed outside
 Uroboros and now has dangerous code, it won't load at startup.
 
+A module repo can publish `manifest.json` in its root with the sha256 of each file:
+
+```json
+{"modules": {"weather.py": "<file sha256>", "tools/notes.py": {"sha256": "<file sha256>"}}}
+```
+
+`.dlm` and `.uplm` fetch the manifest from the same commit as the module and check the downloaded file against it.
+A mismatch cancels the install; a match is marked 🔏 in the reply. Files the manifest doesn't list install as before,
+without the mark. A manifest that exists but can't be read also cancels the install. Compute a hash with
+`sha256sum weather.py`.
+
 At runtime third-party modules are restricted too: they can't read `self.client.session`, open the session,
 `config.json` or `uroboros.db`, send account takeover requests (terminating sessions, changing password or phone, QR
 login, logout, spending stars), or pass session files to shell commands. Attempts raise `PermissionError` and notify
@@ -393,3 +450,13 @@ Saved Messages. Restrictions are lifted if the user confirmed the dangerous code
 `.security trust <module>`.
 
 If your module really needs any of this, explain why in its description: the user sees the warning and decides.
+
+## Publishing a repo
+
+Keep your modules in a GitHub repo: `.dlm owner/repo` lists its root `.py` files, and after `.addrepo owner/repo`
+they install by name. A ready-to-copy layout is in
+[`templates/modules-repo/`](https://github.com/asykixd/uroboros/tree/master/templates/modules-repo): an example
+module, a README, a `manifest.json` placeholder and a GitHub Actions workflow. The workflow installs
+`uroboros-userbot` from PyPI and runs `tools/check_modules.py`, which scans and loads every module the way `.dlm`
+does: dangerous code or a load error fails the check. Copy the directory into a new repo and replace `hello.py`
+with your modules.

@@ -8,6 +8,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .logs import protect
+from .service_state import atomic_write
+
 DEFAULT_PREFIX = "."
 
 
@@ -40,7 +43,7 @@ class Config:
 
 def get_data_dir() -> Path:
     path = Path(os.environ.get("UROBOROS_DATA") or Path.cwd() / "data").resolve()
-    path.mkdir(parents=True, exist_ok=True)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix":
         # Здесь лежит сессия: доступ к ней = доступ к аккаунту.
         path.chmod(0o700)
@@ -48,14 +51,19 @@ def get_data_dir() -> Path:
 
 
 def _valid(api_id: str | None, api_hash: str | None) -> bool:
-    return bool(api_id and str(api_id).isdigit() and api_hash and re.fullmatch(r"[0-9a-f]{32}", api_hash))
+    return bool(
+        api_id
+        and re.fullmatch(r"\d{1,10}", api_id)
+        and 0 < int(api_id) <= 2**31 - 1
+        and api_hash
+        and re.fullmatch(r"[0-9a-f]{32}", api_hash)
+    )
 
 
 def save_credentials(data_dir: Path, api_id: int, api_hash: str) -> None:
+    protect(api_hash)
     path = data_dir / "config.json"
-    path.write_text(json.dumps({"api_id": int(api_id), "api_hash": api_hash}), "utf-8")
-    if os.name == "posix":
-        path.chmod(0o600)
+    atomic_write(path, json.dumps({"api_id": int(api_id), "api_hash": api_hash}).encode("utf-8"))
 
 
 def valid_credentials(api_id: object, api_hash: object) -> bool:
@@ -83,4 +91,6 @@ def load_config(*, prompt: bool = True) -> Config | None:
             print("api_id должен быть числом, api_hash — 32 hex-символа. Попробуйте ещё раз.")
         save_credentials(data_dir, int(api_id), api_hash)
 
+    assert api_id is not None and api_hash is not None  # checked by valid_credentials or the prompt
+    protect(api_hash)
     return Config(api_id=int(api_id), api_hash=api_hash, data_dir=data_dir)

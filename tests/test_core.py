@@ -1,4 +1,6 @@
 import asyncio
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -97,6 +99,29 @@ def test_database_roundtrip(tmp_path):
     database.close()
 
 
+@pytest.mark.parametrize("readonly", [False, True])
+def test_database_closes_connection_when_loading_invalid_data(tmp_path, monkeypatch, readonly):
+    path = tmp_path / "invalid.db"
+    with closing(Database(path)) as db:
+        db._conn.execute("INSERT INTO kv VALUES ('test', 'bad', 'invalid JSON')")
+        db._conn.commit()
+
+    connect = sqlite3.connect
+    opened = []
+
+    def track(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", track)
+    with pytest.raises(ValueError):
+        Database(path, readonly=readonly)
+    assert len(opened) == 1
+    with closing(opened[0]) as conn, pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        conn.execute("SELECT 1")
+
+
 def test_module_config(db):
     config = ModuleConfig(
         ConfigValue("n", 5, validator=Integer(minimum=1)),
@@ -152,6 +177,24 @@ def test_reinstall_replaces(loader):
     assert len(loader.watchers) == 1
 
 
+def test_reinstall_from_same_source_can_rename_the_module(loader):
+    origin = "https://example.com/demo.py"
+    run(loader.install(DEMO, origin))
+    (replacement,) = run(loader.install(DEMO.replace("class Demo", "class Renamed"), origin))
+    assert loader.get_module("demo") is None
+    assert loader.get_command("hi").module is replacement
+    assert loader.installed() == {"demo": origin}
+
+
+def test_duplicate_module_names_are_rejected_before_registration(loader):
+    source = DEMO + '\nclass Other(Module):\n    name = "Demo"\n'
+    with pytest.raises(LoadError, match="Demo"):
+        run(loader.install(source, "file:demo.py"))
+    assert loader.modules == {}
+    assert loader.commands == {}
+    assert loader.installed() == {}
+
+
 def test_persisted_modules_load_after_restart(loader, db, tmp_path):
     run(loader.install(DEMO, "a"))
     fresh = Loader(None, db, tmp_path / "modules")
@@ -168,11 +211,17 @@ def test_cannot_replace_builtin(loader):
 
 
 def test_command_conflict(loader):
-    run(loader.install(DEMO, "a"))
+    (demo,) = run(loader.install(DEMO, "a"))
     src = DEMO.replace("class Demo", "class Other")
     with pytest.raises(LoadError, match="уже занята"):
         run(loader.install(src, "b"))
     assert loader.get_module("other") is None
+    (other,) = run(loader.install(src.replace('"hi", aliases=["hello"]', '"other"'), "b"))
+    with pytest.raises(LoadError, match="уже занята"):
+        run(loader.install(DEMO.replace('aliases=["hello"]', 'aliases=["other"]'), "a"))
+    assert loader.get_command("hello").module is demo
+    assert loader.get_command("other").module is other
+    assert loader.installed() == {"demo": "a", "other": "b"}
 
 
 def test_bad_sources(loader):
@@ -273,7 +322,7 @@ def test_requires_rejects_urls_and_options(spec):
 
 
 def test_download_requires_https():
-    with pytest.raises(LoadError, match="только по https"):
+    with pytest.raises(LoadError, match="публичные HTTPS-адреса"):
         asyncio.run(download.download("http://example.com/mod.py"))
 
 
@@ -289,3 +338,83 @@ def test_system_exit_in_module_is_a_load_error(loader):
     with pytest.raises(LoadError, match="SystemExit"):
         asyncio.run(loader.load_source(source, origin="file:q.py"))
     assert loader.get_module("quitter") is None
+
+
+def test_failed_update_restores_previous_version(loader):
+    run(loader.install(DEMO, "a"))
+    broken = DEMO.replace("self.loaded = True", "raise RuntimeError('boom')").replace('"hi"', '"hey"')
+    with pytest.raises(LoadError, match="boom"):
+        run(loader.install(broken, "b"))
+    assert loader.get_command("hi").module.loaded and loader.get_command("hey") is None
+    assert loader.installed() == {"demo": "a"}
+
+    bad_init = DEMO.replace("self.loaded = False", "self.loaded = 1 / 0")
+    with pytest.raises(LoadError, match="ZeroDivisionError"):
+        run(loader.install(bad_init, "c"))
+    assert loader.get_command("hi") is not None
+
+
+def test_failed_install_metadata_commit_restores_source_and_commands(loader, monkeypatch):
+    run(loader.install(DEMO, "previous"))
+    original = loader.db.set
+
+    def fail(owner, key, value):
+        if owner == "uroboros.loader" and key == "pins":
+            raise OSError("simulated write failure")
+        return original(owner, key, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loader.db, "set", fail)
+        with pytest.raises(OSError, match="simulated write failure"):
+            run(loader.install(DEMO.replace('"hi"', '"hey"'), "new"))
+
+    assert loader.installed() == {"demo": "previous"}
+    assert (loader.modules_dir / "demo.py").read_bytes() == DEMO.encode("utf-8")
+    assert loader.get_command("hi") is not None and loader.get_command("hey") is None
+    run(loader.reload_all())
+    assert loader.get_command("hi") is not None and loader.get_command("hey") is None
+
+
+def test_failed_batch_does_not_run_a_staged_version_outside_the_transaction(loader):
+    source = DEMO.replace("self.loaded = True", "self.set('loaded', True)")
+    broken = DEMO.replace("self.loaded = True", "raise RuntimeError('boom')")
+    with pytest.raises(LoadError, match="boom"):
+        run(loader.install_many([(source, "a", None), (broken, "b", None)]))
+    assert loader.get_module("demo") is None
+    assert loader.db.get("Demo", "loaded") is None
+    assert loader.installed() == {}
+
+
+def test_module_code_errors_are_load_errors(loader):
+    with pytest.raises(LoadError, match="Ошибка в коде модуля: NameError"):
+        run(loader.install("from uroboros import Module\nundefined_name\nclass X(Module):\n    pass\n", "x"))
+    import sys
+
+    assert not [name for name in sys.modules if name.startswith("uroboros.ext.module_")]
+
+
+def test_stems_do_not_collide(loader):
+    run(loader.load_all())
+    weather = "from uroboros import Module\nclass Погода(Module):\n    pass\n"
+    music = "from uroboros import Module\nclass Музыка(Module):\n    pass\n"
+    builtin_like = "from uroboros import Module\nclass Loader_Cmds(Module):\n    pass\n"
+    stems = [run(loader.install(src, "x"))[0]._stem for src in (weather, music, builtin_like)]
+    assert stems == ["module", "module_2", "loader_cmds_2"]
+    assert run(loader.install(weather, "y"))[0]._stem == "module"  # обновление — тот же файл
+    run(loader.uninstall("Loader_Cmds"))
+    assert loader.get_command("dlm") is not None
+
+
+def test_unreadable_module_file_does_not_stop_startup(loader, db, tmp_path):
+    run(loader.install(DEMO, "a"))
+    run(loader.install("from uroboros import Module\nclass Other(Module):\n    pass\n", "b"))
+    (tmp_path / "modules" / "demo.py").write_bytes("# \xff\n".encode("cp1251", errors="ignore") + b"\xff\xfe")
+    fresh = Loader(None, db, tmp_path / "modules")
+    run(fresh.load_all())
+    assert fresh.get_module("other") is not None and fresh.get_module("demo") is None
+
+
+def test_missing_dependency_prevents_running_module_source(builtin_loader):
+    source = "# requires: uroboros-test-missing-package==1\nraise AssertionError('module ran')\n"
+    with pytest.raises(LoadError, match="uroboros-test-missing-package==1"):
+        asyncio.run(builtin_loader.install(source, "file:missing.py", force=True))
