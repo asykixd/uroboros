@@ -25,6 +25,8 @@
   <a href="README.md"><b>🇬🇧 English</b></a>
 </p>
 
+> **Хотите попробовать Uroboros 2?** [Бета-версия](v2/README.ru.md) — отдельное приложение для настройки правил Telegram в локальной веб-панели. Остальная часть страницы посвящена юзерботу Uroboros 1.
+
 <p align="center">
   <img src="docs/assets/preview-ru.svg" width="720" alt="Сообщения Uroboros в Telegram">
 </p>

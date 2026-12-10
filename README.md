@@ -23,8 +23,10 @@
   <a href="https://asykixd.github.io/uroboros/commands/"><b>⌨️ Commands</b></a> ·
   <a href="https://asykixd.github.io/uroboros/modules/"><b>🧩 Write modules</b></a> ·
   <a href="https://github.com/asykixd/uroboros-modules"><b>📦 Modules</b></a> ·
-  <a href="https://github.com/asykixd/uroboros/blob/master/README.ru.md"><b>🇷🇺 Русский</b></a>
+  <a href="README.ru.md"><b>🇷🇺 Русский</b></a>
 </p>
+
+> **Trying Uroboros 2?** The [beta](v2/README.md) is a separate app for building Telegram rules in a local browser panel. The rest of this page describes the Uroboros 1 userbot.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/asykixd/uroboros/master/docs/assets/preview-en.svg?v=2" width="720" alt="Uroboros messages in Telegram">
