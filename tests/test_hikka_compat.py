@@ -117,26 +117,34 @@ def test_container_output_is_bounded_and_timed_out_containers_are_removed(tmp_pa
 
             def kill(self):
                 self.returncode = -9
+                self.stdout.feed_eof()
 
-            async def communicate(self):
-                return b"", b""
+            async def wait(self):
+                return self.returncode
 
         process = HungProcess()
         commands = []
 
+        async def removed():
+            return 0
+
         async def start(*command, **kwargs):
+            assert "GITHUB_TOKEN" not in kwargs["env"]
             commands.append(command)
+            if command[1] == "rm":
+                return SimpleNamespace(wait=removed)
+            assert kwargs["stdin"].read() == b"pass\n"
             return process
 
+        monkeypatch.setenv("GITHUB_TOKEN", "unused")
         monkeypatch.setattr(compat.asyncio, "create_subprocess_exec", start)
         monkeypatch.setattr(compat, "CONTAINER_TIMEOUT", 0.01)
-        monkeypatch.setattr(compat.subprocess, "run", lambda command, **kwargs: commands.append(command))
         path = tmp_path / "0000.py"
         path.write_bytes(b"pass\n")
         entry = compat.Input("o/r", "a" * 40, "test.py", hashlib.sha256(path.read_bytes()).hexdigest())
         result = await compat._container(path, entry, "compat:local", ["docker"])
         assert result == (compat.FAIL, "worker exceeded wall-clock limit")
         assert commands[0][commands[0].index("--network") + 1] == "none"
-        assert process.returncode == -9 and commands[1] == ["docker", "rm", "-fv", commands[0][3]]
+        assert process.returncode == -9 and commands[1] == ("docker", "rm", "-fv", commands[0][3])
 
     asyncio.run(scenario())

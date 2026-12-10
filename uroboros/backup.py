@@ -17,17 +17,15 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from cryptography.exceptions import InvalidTag
 
-from . import __version__, artifacts, logs, migrations, service_state
+from . import __version__, artifacts, download, logs, migrations, service_state
 from .database import LOADER_OWNER, MAIN_OWNER, SYSTEM_PREFIX, Database
 from .errors import LoadError
 from .loader import BUILTIN_DIR, lib_file_name, source_hash
-
-if TYPE_CHECKING:
-    from typing_extensions import Buffer
+from .worker_runtime import WORKER_OWNER
 
 MANIFEST = "manifest.json"
 DB_FILE = "db.json"
@@ -46,13 +44,11 @@ class BackupError(LoadError):
     """Архив повреждён или не похож на бэкап Uroboros."""
 
 
-class IncomingArchive(io.BytesIO):
+class IncomingArchive(download.BoundedFile):
     """Reject oversized Telegram downloads as soon as their actual size reaches the limit."""
 
-    def write(self, data: Buffer, /) -> int:
-        if self.tell() + memoryview(data).nbytes > MAX_ARCHIVE:
-            raise BackupError("Архив больше 50 МБ")
-        return super().write(data)
+    def __init__(self):
+        super().__init__(MAX_ARCHIVE, BackupError("Архив больше 50 МБ"))
 
 
 @dataclass
@@ -72,6 +68,17 @@ class Restored:
     modules: list[str]
 
 
+def _saved_sources(modules_dir: Path) -> dict[str, Path]:
+    paths = {}
+    for path in modules_dir.glob("*.py"):
+        if not artifacts.valid_stem(path.stem):
+            continue
+        target = artifacts.source_path(modules_dir, path.stem)
+        if target.is_file():
+            paths[path.stem] = target
+    return paths
+
+
 def preview(db: Database, modules_dir: Path, archive: Archive, dump: dict[str, dict[str, Any]]) -> dict[str, Any]:
     current = db.dump()
     before = {
@@ -81,12 +88,15 @@ def preview(db: Database, modules_dir: Path, archive: Archive, dump: dict[str, d
         (owner, key): value for owner, keys in dump.items() if owner != LOADER_OWNER for key, value in keys.items()
     }
     installed = current.get(LOADER_OWNER, {}).get("installed", {})
+    sources = _saved_sources(artifacts.source_directory(modules_dir))
     files = 0
-    for stem in set(installed) | set(archive.modules):
-        target = artifacts.source_path(modules_dir, stem)
-        old = target.read_bytes() if target.is_file() else None
+    for stem in sources.keys() | archive.modules.keys():
+        target = sources.get(stem)
         new = archive.modules[stem].encode("utf-8") if stem in archive.modules else None
-        files += old != new
+        if target is None or new is None or target.stat().st_size != len(new):
+            files += 1
+        else:
+            files += target.read_bytes() != new
     return {
         "files_changed": files,
         "settings_added": len(after.keys() - before.keys()),
@@ -100,22 +110,46 @@ def capture(
     db: Database, modules_dir: Path, owner: int | None = None, *, full: bool = False
 ) -> tuple[dict, dict, dict[str, str]]:
     dump = db.dump()
+    installed = dump.get(LOADER_OWNER, {}).get("installed", {})
+    paths = _saved_sources(artifacts.source_directory(modules_dir))
     if not full:
         token = dump.get("uroboros.inline", {}).get("token")
         if isinstance(token, str):
             logs.protect(token)
-        dump.pop("uroboros.inline", None)
-        dump.pop("uroboros.security", None)
-        for namespace, values in dump.items():
-            if not namespace.startswith(SYSTEM_PREFIX):
-                dump[namespace] = _redact_values(values)
-    installed = dump.get(LOADER_OWNER, {}).get("installed", {})
+        portable_main = {
+            key: value
+            for key, value in dump.get(MAIN_OWNER, {}).items()
+            if key in {"lang", "prefix", migrations.SCHEMA_KEY}
+        }
+        dump = {
+            namespace: _redact_values(values)
+            for namespace, values in dump.items()
+            if not namespace.startswith(SYSTEM_PREFIX) and namespace not in _LOCAL_MODULES
+        }
+        if portable_main:
+            dump[MAIN_OWNER] = portable_main
+        if installed:
+            dump[LOADER_OWNER] = {"installed": {stem: f"file:backup/{stem}.py" for stem in installed}}
+    missing = sorted(installed.keys() - paths.keys())
+    if missing and not full:
+        raise BackupError(f"В каталоге модулей нет файлов: {', '.join(missing)}")
     modules = {}
-    for stem in sorted(installed):
-        path = artifacts.source_path(modules_dir, stem)
-        if path.exists():
-            modules[stem] = path.read_bytes().decode("utf-8")
+    for stem in sorted(paths if full else installed):
+        path = paths[stem]
+        with path.open("rb") as file:
+            source = file.read(MAX_MODULE + 1)
+        if len(source) > MAX_MODULE:
+            raise BackupError(f"Файл {stem}.py больше 2 МБ")
+        try:
+            text = source.decode("utf-8")
+        except UnicodeDecodeError:
+            raise BackupError(f"{stem}.py не в UTF-8") from None
+        if not full and logs.redact(text) != text:
+            raise BackupError(f"В {stem}.py обнаружен секрет. Создайте зашифрованный локальный бэкап.")
+        modules[stem] = text
     manifest = {"uroboros": __version__, "created": int(time.time()), "owner": owner}
+    if missing:
+        manifest["missing_modules"] = missing
     return manifest, dump, modules
 
 
@@ -125,25 +159,36 @@ def _redact_values(value: Any) -> Any:
     if isinstance(value, list):
         return [_redact_values(item) for item in value]
     if isinstance(value, dict):
-        return {key: _redact_values(item) for key, item in value.items()}
+        return {key: _redact_values(item) for key, item in value.items() if logs.redact(key) == key}
     return value
 
 
 def pack(snapshot: tuple[dict, dict, dict[str, str]]) -> bytes:
     manifest, dump, modules = snapshot
     buffer = io.BytesIO()
+    if len(modules) + 2 > MAX_ENTRIES:
+        raise BackupError("Слишком много файлов в архиве")
+    manifest_data = json.dumps(manifest).encode()
+    db_data = json.dumps(dump, ensure_ascii=False, indent=1).encode()
+    remaining = MAX_ARCHIVE - len(manifest_data) - len(db_data)
+    if remaining < 0:
+        raise BackupError("Архив больше 50 МБ")
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(MANIFEST, json.dumps(manifest))
-        archive.writestr(DB_FILE, json.dumps(dump, ensure_ascii=False, indent=1))
+        archive.writestr(MANIFEST, manifest_data)
+        archive.writestr(DB_FILE, db_data)
         for stem, source in modules.items():
-            archive.writestr(f"modules/{stem}.py", source)
+            raw = source.encode()
+            remaining -= len(raw)
+            if remaining < 0:
+                raise BackupError("Архив больше 50 МБ")
+            archive.writestr(f"modules/{stem}.py", raw)
+    if buffer.tell() > MAX_ARCHIVE:
+        raise BackupError("Архив больше 50 МБ")
     return buffer.getvalue()
 
 
 def create(db: Database, modules_dir: Path, owner: int | None = None, *, full: bool = False) -> bytes:
     archive = pack(capture(db, modules_dir, owner, full=full))
-    if len(archive) > MAX_ARCHIVE:
-        raise BackupError("Архив больше 50 МБ")
     if full:
         return FULL_HEADER + service_state.seal(modules_dir.parent, FULL_HEADER, archive)
     return archive
@@ -162,6 +207,15 @@ def _read(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
     if len(data) > limit:
         raise BackupError(f"Файл {info.filename} в архиве слишком большой")
     return data
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
 
 
 def parse(data: bytes, *, authenticate_at: Path | None = None) -> Archive:
@@ -201,9 +255,9 @@ def _parse(data: bytes, authenticated: bool) -> Archive:
         try:
             manifest_raw = _read(archive, names[MANIFEST], 4096)
             db_raw = _read(archive, names[DB_FILE], MAX_ARCHIVE - len(manifest_raw))
-            manifest = json.loads(manifest_raw)
-            dump = json.loads(db_raw)
-        except (ValueError, UnicodeDecodeError):
+            manifest = json.loads(manifest_raw, object_pairs_hook=_unique_keys)
+            dump = json.loads(db_raw, object_pairs_hook=_unique_keys)
+        except (ValueError, RecursionError):
             raise BackupError("Повреждён manifest.json или db.json") from None
         if not isinstance(manifest, dict):
             raise BackupError("manifest.json: неверная структура")
@@ -218,7 +272,7 @@ def _parse(data: bytes, authenticated: bool) -> Archive:
                 not match
                 or not artifacts.valid_stem(match[1])
                 or stat.S_ISLNK(info.external_attr >> 16)
-                or (BUILTIN_DIR / f"{match[1]}.py").exists()
+                or (not authenticated and (BUILTIN_DIR / f"{match[1]}.py").exists())
             ):
                 raise BackupError(f"Лишний файл в архиве: {name}")
             raw = _read(archive, info, min(remaining, MAX_MODULE))
@@ -234,7 +288,10 @@ def _parse(data: bytes, authenticated: bool) -> Archive:
 
     installed = dump.get(LOADER_OWNER, {}).get("installed", {})
     if not isinstance(installed, dict) or any(
-        not artifacts.valid_stem(stem) or not isinstance(origin, str) or origin == "builtin"
+        not artifacts.valid_stem(stem)
+        or (BUILTIN_DIR / f"{stem}.py").exists()
+        or not isinstance(origin, str)
+        or origin == "builtin"
         for stem, origin in installed.items()
     ):
         raise BackupError("db.json: неверный список модулей")
@@ -242,9 +299,9 @@ def _parse(data: bytes, authenticated: bool) -> Archive:
     if not isinstance(caches, dict) or any(name != lib_file_name(url) for url, name in caches.items()):
         raise BackupError("db.json: недопустимое имя кеша библиотеки")
     missing = set(installed) - set(modules)
-    if missing:
+    if missing and (not authenticated or manifest.get("missing_modules") != sorted(missing)):
         raise BackupError(f"В архиве нет файлов модулей: {', '.join(sorted(missing))}")
-    if set(modules) - set(installed):
+    if not authenticated and set(modules) - set(installed):
         raise BackupError("Архив содержит незарегистрированные файлы модулей")
     # An older schema is migrated on the restart after restoring; a newer one this version can't read.
     if migrations.dump_version(dump) > migrations.LATEST:
@@ -279,6 +336,8 @@ def import_settings(archive: Archive, db: Database) -> dict[str, dict[str, Any]]
         trusted = {stem: hashes.get(stem) for stem in trusted}
     new_hashes = {stem: source_hash(source) for stem, source in archive.modules.items()}
     same = {stem for stem, digest in new_hashes.items() if hashes.get(stem) == digest}
+    if WORKER_OWNER in result:
+        result[WORKER_OWNER] = {stem: state for stem, state in result[WORKER_OWNER].items() if stem in same}
     loader.update(
         installed={
             stem: installed[stem] if stem in same and stem in installed else f"file:backup/{stem}.py"
@@ -339,8 +398,10 @@ def recover(db: Database, modules_dir: Path) -> None:
             for stem in old:
                 previous = artifacts.source_path(root / "previous", stem)
                 if previous.exists():
-                    previous.replace(artifacts.source_path(modules_dir, stem))
+                    service_state.atomic_write(artifacts.source_path(modules_dir, stem), previous.read_bytes())
             service_state.sync_directory(modules_dir)
+        journal.unlink()
+        service_state.sync_directory(root)
     shutil.rmtree(root)
 
 
@@ -356,12 +417,9 @@ def apply(dump: dict[str, dict[str, Any]], modules: dict[str, str], db: Database
     for url in caches:
         artifacts.source_path(modules_dir / "libs", lib_file_name(url).removesuffix(".py"))
     recover(db, modules_dir)
-    old = {
-        path.stem: artifacts.source_path(modules_dir, path.stem)
-        for path in modules_dir.glob("*.py")
-        if artifacts.valid_stem(path.stem)
-    }
+    old = _saved_sources(modules_dir)
     modules_dir.mkdir(parents=True, exist_ok=True)
+    service_state.sync_directory(modules_dir.parent)
     root = _journal_path(modules_dir)
     root.parent.mkdir(mode=0o700, exist_ok=True)
     root.mkdir(mode=0o700)
@@ -373,15 +431,16 @@ def apply(dump: dict[str, dict[str, Any]], modules: dict[str, str], db: Database
         previous.mkdir(mode=0o700)
         for stem, source in modules.items():
             service_state.atomic_write(staged / f"{stem}.py", source.encode("utf-8"))
-        snapshot = service_state.seal(modules_dir.parent, b"restore-snapshot-v1", json.dumps(db.dump()).encode("ascii"))
-        service_state.atomic_write(root / "previous-db.urb", snapshot)
+        for stem, path in old.items():
+            service_state.atomic_write(previous / f"{stem}.py", path.read_bytes())
+        service_state.sync_directory(root)
         record = [token, modules_dir.name, sorted(old), sorted(paths)]
         payload = json.dumps(record, sort_keys=True).encode("ascii")
         signature = service_state.sign(modules_dir.parent, _RESTORE_PURPOSE, payload)
         service_state.atomic_write(root / "journal.json", json.dumps([record, signature]).encode("ascii"))
         for stem, path in old.items():
-            path.replace(previous / f"{stem}.py")
-        service_state.sync_directory(previous)
+            if stem not in paths:
+                path.unlink()
         for stem, path in paths.items():
             (staged / f"{stem}.py").replace(path)
         service_state.sync_directory(modules_dir)

@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 import pytest
 from conftest import FakeMessage
@@ -112,7 +113,7 @@ def test_dlm_from_trusted_repo_still_asks_for_dangerous(builtin_loader, monkeypa
     loader.get_module("loader").db.set("repos", ["someone/mods"])
     text = run_command(loader, ".dlm someone/mods/demo")
     assert text.startswith("🚨 <b>Модуль может навредить аккаунту") and "выгружает сессию" in text
-    assert "dlm -f someone/mods/demo" in text and loader.get_module("demo") is None
+    assert "dlm --confirm " in text and loader.get_module("demo") is None
 
     text = run_command(loader, ".dlm -f someone/mods/demo")
     assert text.startswith("✅") and "🚨 <b>Опасное</b>" in text
@@ -128,7 +129,7 @@ def test_uplm_skips_dangerous_update(builtin_loader, monkeypatch):
     monkeypatch.setattr(download, "download", fake_download)
     text = run_command(loader, ".uplm demo")
     assert text.startswith("🚨 <b>В обновлениях модулей опасный код") and "выгружает сессию" in text
-    assert "uplm -f demo" in text and "save" not in (loader.modules_dir / "demo.py").read_text(encoding="utf-8")
+    assert "uplm --confirm " in text and "save" not in (loader.modules_dir / "demo.py").read_text(encoding="utf-8")
 
     assert "обновлён" in run_command(loader, ".uplm -f demo")
     assert "save" in (loader.modules_dir / "demo.py").read_text(encoding="utf-8")
@@ -156,7 +157,8 @@ def test_restore_refuses_dangerous_modules(builtin_loader):
     assert text.startswith("🚨") and "<b>demo</b>: выгружает сессию" in text and "restore -f" in text
     assert restarted == []
 
-    assert run_command(loader, ".restore -f", Reply()).startswith("✅")
+    confirm = re.search(r"restore -f [0-9a-f]{16}", text)[0]
+    assert run_command(loader, "." + confirm, Reply()).startswith("✅")
     assert len(restarted) == 1
 
 

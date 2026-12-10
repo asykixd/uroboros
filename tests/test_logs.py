@@ -64,3 +64,20 @@ def test_tail_uses_uroboros_handler_and_reads_a_bounded_tail(tmp_path, monkeypat
         for handler in (discard, with_handler):
             root.removeHandler(handler)
             handler.close()
+
+
+def test_tail_reads_after_rollover(tmp_path):
+    root = logging.getLogger()
+    handler = logs._LogHandler(tmp_path / "uroboros.log", maxBytes=150, backupCount=1, encoding="utf-8")
+    handler.setFormatter(logs._Formatter(logs.FORMAT))
+    root.addHandler(handler)
+    try:
+        for label in ("first", "second", "third"):
+            record = logging.LogRecord("test", logging.INFO, __file__, 1, "%s %s", (label, "x" * 50), None)
+            handler.handle(record)
+            assert f"test: {label} " in logs.tail(1)[0]
+        assert len(logs.log_files()) == 2
+        assert "test: second " in logs.tail(2)[0]
+    finally:
+        root.removeHandler(handler)
+        handler.close()

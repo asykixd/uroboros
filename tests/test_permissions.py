@@ -6,7 +6,7 @@ import sys
 import pytest
 from conftest import FakeMessage
 
-from uroboros import guard
+from uroboros import download, guard
 from uroboros.ratelimit import module_context
 
 MODULE = """{header}
@@ -87,7 +87,7 @@ def test_module_without_header_is_not_limited(env):
     assert blocked == []
 
 
-def test_undeclared_permissions_are_blocked(env):
+def test_undeclared_permissions_are_blocked(env, monkeypatch):
     loader, notes, blocked = env
     install(loader, "# meta permissions: network")
     assert call(loader, f"connect {free_port()}") == "ok"
@@ -103,10 +103,17 @@ def test_undeclared_permissions_are_blocked(env):
     assert "def " in call(loader, f"readfile {os.__file__}")
 
     # The core acting for the module is not limited: here it caches a library the module imports.
-    loader.libs_dir.mkdir(parents=True)
-    loader.lib_path("https://example.com/lib.py").write_text("X = 1\n", encoding="utf-8")
-    with module_context(loader.get_module("demo")):
-        assert asyncio.run(loader.import_lib("https://example.com/lib.py", loader.get_module("demo"))).X == 1
+    url = "https://example.com/lib.py"
+
+    async def fake_download(source_url):
+        assert source_url == url
+        return b"X = 1\n"
+
+    monkeypatch.setattr(download, "download", fake_download)
+    module = loader.get_module("demo")
+    with module_context(module):
+        assert asyncio.run(module.import_lib(url)).X == 1
+    assert loader.lib_path(url).read_bytes() == b"X = 1\n"
 
 
 def test_short_header_and_none(env):

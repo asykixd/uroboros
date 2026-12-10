@@ -68,7 +68,10 @@ import sys
 from pathlib import Path
 
 with Path(sys.argv[1]).open("rb") as file:
-    metadata = json.loads(file.read(65537))
+    payload = file.read(65537)
+if len(payload) > 65536:
+    raise SystemExit("Release manifest is too large")
+metadata = json.loads(payload)
 tag, commit = metadata.get("tag", ""), metadata.get("commit", "")
 if (
     metadata.get("schema") != 1 or metadata.get("repository") != "asykixd/uroboros"
@@ -111,11 +114,13 @@ if [ ! -x .venv/bin/python ]; then
     "$PYTHON" -m venv .venv
 fi
 say "Installing dependencies (building them in Termux may take a few minutes)"
-.venv/bin/python -m pip install --disable-pip-version-check -q --upgrade pip
 if [ -n "$RELEASE_MANIFEST" ]; then
-    .venv/bin/python -m pip install --disable-pip-version-check -q -c .github/constraints.txt setuptools
-    .venv/bin/python -m pip install --disable-pip-version-check -q --no-build-isolation -c .github/constraints.txt -e .
+    .venv/bin/python -m pip --isolated install --disable-pip-version-check -q \
+        --upgrade -c .github/constraints.txt pip setuptools
+    .venv/bin/python -m pip --isolated install --disable-pip-version-check -q \
+        --no-build-isolation -c .github/constraints.txt -e .
 else
+    .venv/bin/python -m pip install --disable-pip-version-check -q --upgrade pip
     .venv/bin/python -m pip install --disable-pip-version-check -q -e .
 fi
 

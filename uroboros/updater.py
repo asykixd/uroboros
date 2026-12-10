@@ -42,6 +42,7 @@ PYPI_URL = "https://pypi.org/pypi/{}/json"
 VERSION_KEY_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(.*)$")
 GITHUB_REPO = "asykixd/uroboros"
 RELEASE_REMOTE = f"https://github.com/{GITHUB_REPO}"
+RELEASE_HOSTS = ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
 ARCHIVE_URL = "https://github.com/{repo}/archive/{sha}.zip"
 ARCHIVE_RE = re.compile(rf"https://github\.com/{GITHUB_REPO}/archive/([0-9a-f]{{40}})\.zip\Z")
 DIST_NAME = "uroboros-userbot"
@@ -84,6 +85,7 @@ class Update:
     label: str  # как показать пользователю
     sha: str
     commits: list[str] = field(default_factory=list)  # «хеш сообщение», новые сверху
+    release_tag: str = ""
 
 
 def in_docker() -> bool:
@@ -113,6 +115,19 @@ async def _git_ok(*args: str) -> str:
     if code != 0:
         raise UpdateError(f"git {' '.join(args)}: {output[-500:]}")
     return output
+
+
+def official_git_remote(url: str) -> bool:
+    return url.rstrip("/").removesuffix(".git") in {
+        RELEASE_REMOTE,
+        f"git@github.com:{GITHUB_REPO}",
+        f"ssh://git@github.com/{GITHUB_REPO}",
+    }
+
+
+async def _check_git_origin() -> None:
+    if not official_git_remote(await _git_ok("remote", "get-url", "origin")):
+        raise UpdateError("Git origin не указывает на официальный репозиторий Uroboros")
 
 
 def tag_key(tag: str) -> tuple[int, int, int, int] | None:
@@ -154,7 +169,13 @@ async def check(channel: str) -> Update | None:
             return None  # стоит версия новее канала (например, переключились с beta на stable)
         raise UpdateError(f"Локальная версия расходится с {label}: обновите вручную (git status, git pull)")
     log = await _git_ok("log", "--oneline", "--no-decorate", f"-{MAX_CHANGELOG + 1}", f"HEAD..{sha}")
-    return Update(target=target, label=label, sha=sha, commits=[line for line in log.splitlines() if line])
+    return Update(
+        target=target,
+        label=label,
+        sha=sha,
+        commits=[line for line in log.splitlines() if line],
+        release_tag=target if channel == "stable" else "",
+    )
 
 
 async def _stable_target() -> tuple[str, str]:
@@ -178,12 +199,47 @@ async def _stable_target() -> tuple[str, str]:
 async def install(update: Update, *, data_dir: Path | None = None) -> Rollback:
     """Перематывает на ``update`` и ставит зависимости. При ошибке откатывает git и бросает ``UpdateError``."""
     old = await _git_ok("rev-parse", "HEAD")
-    dependencies = await _prepare_dependencies(data_dir)
-    code, output = await git("merge", "--ff-only", update.sha)
-    if code != 0:
-        raise UpdateError(f"Не удалось обновиться: {output[-500:]}")
-    await _finish(("reset", "--keep", old), data_dir, dependencies)
-    return Rollback("git", old, dependencies=dependencies)
+    if data_dir is not None:
+        await _check_git_origin()
+    with tempfile.TemporaryDirectory(prefix="uroboros-release-") as temp:
+        constraints = None
+        if update.release_tag:
+            constraints = Path(temp) / "constraints.txt"
+            await asyncio.to_thread(_prepare_git_release, update.release_tag, update.sha, constraints)
+            source = await _git_ok("rev-parse", f"{update.sha}:.github/constraints.txt")
+            if source != await _git_ok("hash-object", "--no-filters", str(constraints)):
+                raise UpdateError("Файл версий зависимостей релиза не совпадает с коммитом")
+        dependencies = await _prepare_dependencies(data_dir)
+        rollback = Rollback("git", old, dependencies=dependencies)
+        if data_dir is not None:
+            if not SHA_RE.fullmatch(update.sha):
+                raise UpdateError("Не указан точный коммит обновления")
+            code, _ = await git("merge-base", "--is-ancestor", old, update.sha)
+            if code != 0:
+                raise UpdateError("Локальная версия изменилась с момента проверки обновления")
+            from . import __version__
+
+            await _prepare_git_install(
+                data_dir, rollback, __version__, update.label, branch=await current_branch(), commit=update.sha
+            )
+        code, output = await git("merge", "--ff-only", update.sha)
+        if code != 0:
+            raise UpdateError(f"Не удалось обновиться: {output[-500:]}")
+        await _finish(("reset", "--keep", old), data_dir, dependencies, constraints=constraints)
+    return rollback
+
+
+async def _prepare_git_install(
+    data_dir: Path, rollback: Rollback, previous: str, target: str, *, branch: str, commit: str
+) -> None:
+    from . import healthcheck
+
+    try:
+        await asyncio.to_thread(
+            healthcheck.prepare_git_install, data_dir, rollback, previous, target, branch=branch, commit=commit
+        )
+    except (OSError, ValueError) as error:
+        raise UpdateError(f"Не удалось записать состояние перед обновлением: {error}") from error
 
 
 @dataclass
@@ -193,6 +249,7 @@ class Switch:
     version: str  # версия в целевой ветке
     current_version: str
     spec: str = ""  # что ставить через pip (установка без git)
+    sha: str = ""  # exact git revision presented for confirmation
 
 
 async def current_branch() -> str:
@@ -213,40 +270,79 @@ async def prepare_switch(branch: str, current_version: str) -> Switch:
     if changed:
         raise UpdateError(f"В папке бота есть изменённые файлы, переключение их затронет:\n{changed[:500]}")
     await _git_ok("fetch", "--quiet", "origin", branch)
-    source = await _git_ok("show", f"origin/{branch}:uroboros/__init__.py")
+    sha = await _git_ok("rev-parse", f"origin/{branch}^{{commit}}")
+    source = await _git_ok("show", f"{sha}:uroboros/__init__.py")
     match = VERSION_RE.search(source)
-    return Switch(branch, previous, match[1] if match else "?", current_version)
+    return Switch(branch, previous, match[1] if match else "?", current_version, sha=sha)
 
 
 async def switch(target: Switch, *, data_dir: Path | None = None) -> Rollback:
     """Переходит на ветку и ставит зависимости. При ошибке возвращает прежнюю ветку и бросает ``UpdateError``."""
     old = await _git_ok("rev-parse", "HEAD")
-    dependencies = await _prepare_dependencies(data_dir)
-    code, _ = await git("rev-parse", "--verify", "--quiet", f"refs/heads/{target.branch}")
-    if code == 0:
-        await _git_ok("switch", target.branch)
-        code, output = await git("merge", "--ff-only", f"origin/{target.branch}")
+    if data_dir is not None:
+        await _check_git_origin()
+        if target.previous not in BRANCHES or await current_branch() != target.previous:
+            raise UpdateError("Исходная ветка изменилась или не поддерживает автоматический откат")
+    if target.branch not in BRANCHES or not SHA_RE.fullmatch(target.sha):
+        raise UpdateError("Не указан подтверждённый коммит целевой ветки")
+    local = f"refs/heads/{target.branch}"
+    code, local_sha = await git("rev-parse", "--verify", "--quiet", local)
+    exists = code == 0
+    if exists:
+        code, output = await git("merge-base", "--is-ancestor", local_sha, target.sha)
         if code != 0:
-            back, back_output = await git("switch", target.previous)
-            raise InstallError(
-                f"Локальная ветка {target.branch} расходится с origin",
-                output[-2000:],
-                rolled_back=back == 0,
-                rollback_output=back_output,
+            raise InstallError(f"Локальная ветка {target.branch} расходится с origin", output, rolled_back=True)
+
+    dependencies = await _prepare_dependencies(data_dir)
+    rollback = Rollback("git", old, branch=target.previous, dependencies=dependencies)
+    if data_dir is not None:
+        await _prepare_git_install(
+            data_dir,
+            rollback,
+            target.current_version,
+            f"{target.branch} {target.version}",
+            branch=target.branch,
+            commit=target.sha,
+        )
+    if exists:
+        if local_sha != target.sha:
+            # Fetch the already-local commit without forcing the ref or updating a checked-out branch.
+            await _git_ok(
+                "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", ".", f"{target.sha}:{local}"
             )
+        await _git_ok("switch", "--no-guess", target.branch)
+        code, output = 0, ""
     else:
-        await _git_ok("switch", "--track", "-c", target.branch, f"origin/{target.branch}")
+        await _git_ok("switch", "--no-track", "-c", target.branch, target.sha)
+        code, output = await git("branch", "--set-upstream-to", f"origin/{target.branch}", target.branch)
+    if code == 0 and await _git_ok("rev-parse", "HEAD") != target.sha:
+        code, output = 1, "Целевая ветка изменилась во время переключения"
+    if code != 0:
+        back, back_output = await git("switch", target.previous)
+        raise InstallError(
+            f"Не удалось переключиться на {target.branch}",
+            output[-2000:],
+            rolled_back=back == 0,
+            rollback_output=back_output,
+        )
     await _finish(("switch", target.previous), data_dir, dependencies)
-    return Rollback("git", old, branch=target.previous, dependencies=dependencies)
+    return rollback
 
 
-async def _finish(rollback: tuple[str, ...], data_dir: Path | None, dependencies: str) -> None:
+async def _finish(
+    rollback: tuple[str, ...], data_dir: Path | None, dependencies: str, *, constraints: Path | None = None
+) -> None:
     """Ставит зависимости и проверяет, что новая версия импортируется. Нет — ``git <rollback>``."""
     # Новые зависимости ставятся до рестарта: если не встанут, бот после рестарта не запустится.
     stage = "Не удалось установить зависимости"
-    code, output = await run_process(
-        sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-e", str(REPO_DIR)
-    )
+    pip = (sys.executable, "-m", "pip")
+    install = ("install", "-q", "--disable-pip-version-check", "-e", str(REPO_DIR))
+    command: tuple[str, ...]
+    if constraints is not None:
+        command = (*pip, "--isolated", *install, "--index-url", PYPI_INDEX, "--constraint", str(constraints))
+    else:
+        command = (*pip, *install)
+    code, output = await run_process(*command)
     if code == 0:
         stage = "Новая версия не запускается"
         code, output = await run_process(sys.executable, "-c", "import uroboros.main")
@@ -335,21 +431,24 @@ def _require_dist() -> str:
     return dist
 
 
-def _direct_url() -> str:
-    """Откуда pip поставил пакет (PEP 610, ``direct_url.json``); пусто — с PyPI."""
+def _direct_url() -> str | None:
+    """Откуда pip поставил пакет (PEP 610); пусто — из индекса, None — источник не удалось прочитать."""
     dist = distribution()
     if dist is None:
-        return ""
+        return None
     try:
         raw = importlib.metadata.distribution(dist).read_text("direct_url.json")
-        return json.loads(raw).get("url", "") if raw else ""
-    except Exception:
-        return ""
+        if raw is None:
+            return ""
+        url = json.loads(raw)["url"]
+        return url if isinstance(url, str) and url else None
+    except (OSError, ValueError, KeyError, TypeError, importlib.metadata.PackageNotFoundError):
+        return None
 
 
 def pip_commit() -> str | None:
     """SHA коммита dev, из архива которого поставлен Uroboros; None — версия с PyPI."""
-    match = ARCHIVE_RE.match(_direct_url())
+    match = ARCHIVE_RE.fullmatch(_direct_url() or "")
     return match[1] if match else None
 
 
@@ -384,6 +483,8 @@ def official_installation() -> str | None:
     if distribution() is None:
         return None
     url = _direct_url()
+    if url is None:
+        return None
     if url:
         return url if ARCHIVE_RE.fullmatch(url) else None
     try:
@@ -416,44 +517,39 @@ def rollback_wheel(data_dir: Path, rollback: Rollback) -> Path:
         raise ValueError("Invalid rollback wheel metadata")
     root = service_state.directory(data_dir) / rollback.digest
     path = root / rollback.wheel
-    if path.resolve() != path or _wheel_digest(path) != rollback.digest:
+    if (
+        path.resolve() != path
+        or not path.is_file()
+        or path.stat().st_size > RELEASE_LIMIT
+        or _wheel_digest(path) != rollback.digest
+    ):
         raise ValueError("Invalid rollback wheel contents")
     return path
 
 
-async def _prepare_wheel(data_dir: Path, expected: str) -> Rollback:
+def _prepare_wheel(data_dir: Path, expected: str) -> Rollback:
     ref = official_installation()
-    if ref is None or (not ARCHIVE_RE.fullmatch(ref) and Version(ref.partition("==")[2]) != Version(expected)):
+    if ref is None:
         raise UpdateError("Текущую установку Uroboros не удалось связать с официальным источником")
     try:
+        dist = importlib.metadata.distribution(DIST_NAME)
+        if Version(dist.version) != Version(expected):
+            raise ValueError("Установленная версия Uroboros изменилась")
         root = service_state.directory(data_dir)
         root.mkdir(mode=0o700, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="wheel-", dir=root) as staging:
-            code, output = await run_process(
-                sys.executable,
-                "-m",
-                "pip",
-                "--isolated",
-                "wheel",
-                "--no-deps",
-                "--no-cache-dir",
-                "--index-url",
-                PYPI_INDEX,
-                "--wheel-dir",
-                staging,
-                ref,
-            )
-            wheels = list(Path(staging).glob("*.whl"))
-            if code or len(wheels) != 1 or not _wheel_matches(ref, wheels[0].name):
-                raise UpdateError(f"Не удалось подготовить локальный пакет для отката: {output[-700:]}")
-            wheel = wheels[0]
+            wheel, _ = update_dependencies.pack_installed_wheel(dist, Path(staging), RELEASE_LIMIT)
+            if not _wheel_matches(ref, wheel.name) or wheel.stat().st_size > RELEASE_LIMIT:
+                raise ValueError("Подготовленный пакет отката не соответствует текущей установке")
             digest = _wheel_digest(wheel)
             target = root / digest / wheel.name
             if target.resolve() != target:
                 raise OSError("Rollback wheel directory must not be redirected")
             target.parent.mkdir(mode=0o700, exist_ok=True)
             wheel.replace(target)
-    except OSError as error:
+            service_state.sync_directory(target.parent)
+            service_state.sync_directory(root)
+    except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as error:
         raise UpdateError(f"Не удалось сохранить пакет отката: {error}") from error
     return Rollback("pip", ref, wheel=target.name, digest=digest)
 
@@ -534,20 +630,19 @@ async def check_pip(channel: str, current: str) -> Update | None:
 
 async def install_pip(update: Update, current: str, *, data_dir: Path | None = None) -> Rollback:
     """Ставит версию с PyPI или архив dev. Если она не встала или не запускается — возвращает ``current``."""
-    dependencies = await _prepare_dependencies(data_dir)
     if data_dir is not None and not ARCHIVE_RE.fullmatch(update.target):
         with tempfile.TemporaryDirectory(prefix="uroboros-release-") as temp:
             command = await asyncio.to_thread(_prepare_pip_release, update.target, Path(temp))
-            previous = await _prepare_wheel(data_dir, current)
-            previous.dependencies = dependencies
+            previous = await asyncio.to_thread(_prepare_wheel, data_dir, current)
+            previous.dependencies = await _prepare_dependencies(data_dir)
             await _pip_replace(update.target, previous, data_dir, verified_install=command)
             return previous
     previous = (
-        await _prepare_wheel(data_dir, current)
+        await asyncio.to_thread(_prepare_wheel, data_dir, current)
         if data_dir is not None
         else Rollback("pip", _current_spec(_require_dist(), current))
     )
-    previous.dependencies = dependencies
+    previous.dependencies = await _prepare_dependencies(data_dir)
     await _pip_replace(update.target, previous, data_dir)
     return previous
 
@@ -577,32 +672,54 @@ def _release_fetch(url: str, limit: int, hosts: tuple[str, ...]) -> bytes:
     return data
 
 
+def _read_release_manifest(tag: str, version: Version) -> dict:
+    if re.fullmatch(r"v[0-9][0-9A-Za-z.+-]*", tag) is None or Version(tag[1:]) != version:
+        raise ValueError("Invalid release tag")
+    url = f"{RELEASE_REMOTE}/releases/download/{tag}/release.json"
+    manifest = json.loads(_release_fetch(url, 65536, RELEASE_HOSTS))
+    if (
+        manifest["schema"] != 1
+        or manifest["repository"] != GITHUB_REPO
+        or manifest["tag"] != tag
+        or manifest["version"] != str(version)
+        or not SHA_RE.fullmatch(manifest["commit"])
+    ):
+        raise ValueError("Release source metadata does not match the official tag")
+    return manifest
+
+
+def _release_constraints(tag: str, hashes: dict) -> bytes:
+    lock = _release_fetch(f"{RELEASE_REMOTE}/releases/download/{tag}/constraints.txt", 65536, RELEASE_HOSTS)
+    if hashlib.sha256(lock).hexdigest() != hashes.get("constraints.txt"):
+        raise ValueError("The downloaded constraints differ from the release manifest")
+    return lock
+
+
+def _prepare_git_release(tag: str, commit: str, constraints: Path) -> None:
+    try:
+        manifest = _read_release_manifest(tag, Version(tag[1:]))
+        if manifest["commit"] != commit:
+            raise ValueError("Release source metadata does not match the fetched commit")
+        constraints.write_bytes(_release_constraints(tag, manifest["sha256"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise UpdateError(f"Не удалось проверить релиз {tag}: {error}") from error
+
+
 def _prepare_pip_release(spec: str, path: Path) -> tuple[str, ...]:
     """Require the same wheel digest in GitHub release metadata, PyPI and the downloaded file."""
     if not official_spec(spec) or ARCHIVE_RE.fullmatch(spec):
         raise UpdateError("Ожидалась точная версия официального пакета Uroboros")
     version = Version(spec.partition("==")[2])
     tag = f"v{version}"
-    release_hosts = ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
     try:
-        release = f"{RELEASE_REMOTE}/releases/download/{tag}"
         try:
-            metadata = _release_fetch(f"{release}/release.json", 65536, release_hosts)
+            manifest = _read_release_manifest(tag, version)
         except HTTPError as error:
             if error.code != 404 or version.dev != 0:
                 raise
             tag = f"v{version.base_version}-dev"
-            release = f"{RELEASE_REMOTE}/releases/download/{tag}"
-            metadata = _release_fetch(f"{release}/release.json", 65536, release_hosts)
-        manifest = json.loads(metadata)
-        if (
-            manifest["schema"] != 1
-            or manifest["repository"] != GITHUB_REPO
-            or manifest["tag"] != tag
-            or manifest["version"] != str(version)
-            or not SHA_RE.fullmatch(manifest["commit"])
-            or manifest["commit"] != github.resolve_commit(GITHUB_REPO, f"refs/tags/{tag}")
-        ):
+            manifest = _read_release_manifest(tag, version)
+        if manifest["commit"] != github.resolve_commit(GITHUB_REPO, f"refs/tags/{tag}"):
             raise ValueError("Release source metadata does not match the official tag")
         hashes = manifest["sha256"]
         urls = json.loads(
@@ -622,11 +739,12 @@ def _prepare_pip_release(spec: str, path: Path) -> tuple[str, ...]:
         if not SHA256_RE.fullmatch(digest) or hashes.get(filename) != digest:
             raise ValueError("The wheel digest on PyPI differs from the release manifest")
         wheel = _release_fetch(artifact["url"], RELEASE_LIMIT, ("files.pythonhosted.org",))
-        lock = _release_fetch(f"{release}/constraints.txt", 65536, release_hosts)
-        if hashlib.sha256(wheel).hexdigest() != digest or hashlib.sha256(lock).hexdigest() != hashes.get(
-            "constraints.txt"
-        ):
+        if hashlib.sha256(wheel).hexdigest() != digest:
             raise ValueError("The downloaded bytes differ from the release manifest")
+        lock = _release_constraints(tag, hashes)
+        source = f"{github.RAW}/{GITHUB_REPO}/{manifest['commit']}/.github/constraints.txt"
+        if lock != _release_fetch(source, 65536, ("raw.githubusercontent.com",)):
+            raise ValueError("The release constraints differ from the official commit")
         (path / filename).write_bytes(wheel)
         (path / "constraints.txt").write_bytes(lock)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -715,6 +833,6 @@ async def _pip_replace(
                 rollback, rollback_output = await _restore_dependencies(data_dir, previous.dependencies)
             if rollback == 0:
                 restore_pip_origin(previous.ref)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as error:
             rollback, rollback_output = 1, str(error)
     raise InstallError(stage, output[-2000:], rolled_back=rollback == 0, rollback_output=rollback_output)

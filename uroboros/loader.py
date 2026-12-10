@@ -12,8 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from . import artifacts, download, github, hikka, scan, utils, worker_runtime
+from .activation import collect_handlers, plan_activation, replacement_stem
 from .client import UroborosClient
 from .database import LOADER_OWNER, Database, ModuleDB
 from .decorators import (
@@ -32,7 +34,6 @@ from .extension_source import (
     check_packages,
     check_requires,
     lib_file_name,
-    make_stem,
     parse_meta,
     parse_permissions,
     parse_requires_modules,
@@ -138,6 +139,7 @@ class LoadedLib:
     digest: str
     pin: str | None
     owner: Module
+    pending_db: ModuleDB | None
 
 
 @dataclass
@@ -146,6 +148,7 @@ class Registration:
     digest: str
     builtin: bool
     active: bool = True
+    staged: bool = False
 
 
 def _reason(error: BaseException) -> str:
@@ -175,6 +178,7 @@ class Loader:
         self.callback_handlers: list[CallbackHandler] = []
         self.libs: dict[str, dict[tuple[bool, frozenset[str] | None], LoadedLib]] = {}
         self._staged_libs: dict[str, tuple[str, str | None]] = {}
+        self._lib_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._sources: dict[str, tuple[str, str, str | None]] = {}  # stem → (исходник, origin, filename)
         self._registrations: dict[int, Registration] = {}
         self._handler_tasks: dict[int, dict[asyncio.Task, int]] = {}
@@ -205,7 +209,7 @@ class Loader:
                 yield True
             return
         registration = self.registration(module)
-        if registration is None or not registration.active:
+        if registration is None or not registration.active or registration.staged:
             yield False
             return
         task = asyncio.current_task()
@@ -347,40 +351,56 @@ class Loader:
                         inst.persist()
 
         try:
+            current_origins = installed.copy()
+            current_pins = self.pins()
             for source, origin, pin in candidates:
-                available = [value for _, _, url, pinned, _ in pending for value in (url, pinned) if value]
-                missing = self.missing_modules(source)
-                missing = [url for url in missing if not any(same_module_url(url, other) for other in available)]
+                available = [*current_origins.values(), *current_pins.values()]
+                missing = [
+                    url
+                    for url in parse_requires_modules(source)
+                    if not any(same_module_url(url, other) for other in available)
+                ]
                 if missing:
                     raise MissingModulesError(missing)
-                instances, replaced = await self._load(source, origin=origin, stage=True)
+                stem = replacement_stem(origin, current_origins)
+                instances, replaced = await self._load(source, origin=origin, stem=stem, stage=True)
                 stem = instances[0]._stem
                 pending.append((stem, source, origin, pin, replaced))
                 for old in replaced - {stem}:
                     changes["module", old] = None
                     active.pop(old, None)
+                    current_origins.pop(old, None)
+                    current_pins.pop(old, None)
+                current_origins[stem] = origin
+                current_pins.pop(stem, None)
+                if pin:
+                    current_pins[stem] = pin
                 changes["module", stem] = source.encode("utf-8")
                 first = stem not in installed and stem not in active
                 active[stem] = instances
                 if first:
                     await self._first_install(instances)
-            artifacts.publish(self.modules_dir, self.db, changes, record)
+            self._publish_artifacts(changes, record, self._staged_libs)
         except BaseException:
             for stem in reversed(active):
                 await self.unload_stem(stem)
+            self._staged_libs.clear()
             await self._reload_previous(
-                {stem: entry for stem, entry in previous.items() if ("module", stem) in changes}
+                {stem: entry for stem, entry in previous.items() if self._sources.get(stem) is not entry}
             )
             for _, stem in changes:
                 if stem in failures:
                     self.failures[stem] = failures[stem]
             raise
+        finally:
+            self._staged_libs.clear()
         self.tampered.difference_update(stem for _, stem in changes)
         instances = [inst for group in active.values() for inst in group]
         for inst in instances:
             inst.db.publish()
             if isinstance(inst, worker_runtime.WorkerModule):
                 inst.publish()
+            self._start_handlers(inst)
         return instances
 
     async def _first_install(self, instances: list[Module]) -> None:
@@ -496,7 +516,7 @@ class Loader:
                 raise LoadError("В файле нет ни одного класса-наследника Module")
             try:
                 instances = [cls() for cls in classes]
-            except Exception as e:
+            except (Exception, SystemExit) as e:
                 sys.modules.pop(modname, None)
                 if isinstance(e, LoadError):
                     raise
@@ -521,44 +541,9 @@ class Loader:
     ) -> tuple[list[Module], set[str]]:
         builtin = origin == "builtin"
         digest = source_hash(source)
-        stem = stem or self._free_stem(make_stem(instances[0].name), instances)
+        stem, replaced = plan_activation(self, instances, stem, builtin=builtin, builtin_dir=BUILTIN_DIR)
 
-        # Какие уже загруженные файлы заменяются этим.
-        replaced: set[str] = set()
-        for inst in instances:
-            old = self.get_module(inst.name)
-            if old is None:
-                continue
-            if old.is_builtin and not builtin:
-                raise LoadError(f"Нельзя заменить встроенный модуль {old.name}")
-            replaced.add(old._stem)
-
-        # Конфликты команд с модулями, которые останутся после замены.
-        taken = {
-            name: cmd.module.name
-            for cmd in self.commands.values()
-            if cmd.module._stem not in replaced
-            for name in (cmd.name, *cmd.info.aliases)
-        }
-        for inst in instances:
-            for info, _ in self._collect(inst, COMMAND_ATTR):
-                for name in (info.name, *info.aliases):
-                    if name in taken:
-                        raise LoadError(f"Команда {name} уже занята модулем {taken[name]}")
-                    taken[name] = inst.name
-
-        taken_inline = {
-            name: handler.module.name
-            for name, handler in self.inline_handlers.items()
-            if handler.module._stem not in replaced
-        }
-        for inst in instances:
-            for info, _ in self._collect(inst, INLINE_ATTR):
-                if info.name in taken_inline:
-                    raise LoadError(f"Inline-команда {info.name} уже занята модулем {taken_inline[info.name]}")
-                taken_inline[info.name] = inst.name
-
-        previous = {old: self._sources[old] for old in replaced if old in self._sources}
+        previous = {old: self._sources[old] for old in replaced if old in self._sources} if not stage else {}
         for old_stem in replaced:
             await self.unload_stem(old_stem)
 
@@ -574,11 +559,19 @@ class Loader:
                 inst.loader = self
                 inst.db = ModuleDB(self.db, inst.name, staged=stage)
                 inst.inline = Inline(self, inst)
-                if isinstance(inst.config, ModuleConfig):
-                    inst.config._bind(inst.db)
-                inst._bind(self)
-                self._registrations[id(inst)] = Registration(stem, digest, builtin)
-                self._register(inst)
+                inst._loops = []
+                self._registrations[id(inst)] = Registration(stem, digest, builtin, staged=stage)
+                try:
+                    with module_context(inst):
+                        if isinstance(inst.config, ModuleConfig):
+                            inst.config._bind(inst.db)
+                        inst._bind(self)
+                        self._register(inst)
+                except BaseException:
+                    if self.get_module(inst.name) is not inst:
+                        self._remove_event_handlers(inst)
+                        self._registrations.pop(id(inst), None)
+                    raise
 
             for inst in instances:
                 try:
@@ -591,18 +584,23 @@ class Loader:
         except BaseException as e:
             await self.unload_stem(stem)
             await self._reload_previous(previous)
-            if isinstance(e, LoadError) or not isinstance(e, Exception):
+            if isinstance(e, LoadError) or not isinstance(e, (Exception, SystemExit)):
                 raise
             raise LoadError(f"Не удалось подключить модуль: {e!r}") from e
         self._sources[stem] = (source, origin, filename)
         self.failures.pop(stem, None)
 
         for inst in instances:
-            for task in inst._loops:
-                if task.info.autostart:
-                    task.start()
+            if not stage:
+                self._start_handlers(inst)
             log.info("Загружен модуль %s (%s)", inst.name, origin)
         return instances, replaced
+
+    def _start_handlers(self, inst: Module) -> None:
+        self._registrations[id(inst)].staged = False
+        for task in inst._loops:
+            if task.info.autostart:
+                task.start()
 
     async def _reload_previous(self, previous: dict[str, tuple[str, str, str | None]]) -> None:
         """Новая версия не запустилась: возвращаем то, что она заменила."""
@@ -611,18 +609,6 @@ class Loader:
                 await self._load(source, origin=origin, stem=old_stem, filename=filename)
             except Exception:
                 log.exception("Не удалось вернуть прежнюю версию модуля %s", old_stem)
-
-    def _free_stem(self, base: str, instances: list[Module]) -> str:
-        """Имя файла для нового стороннего модуля, не занятое другим модулем и встроенными."""
-        if not base.strip("_"):
-            base = "module"  # имя целиком не латиницей
-        names = {inst.name.lower() for inst in instances}
-        taken = {m._stem for m in self.modules.values() if m.name.lower() not in names}
-        taken |= {path.stem for path in BUILTIN_DIR.glob("*.py")}
-        stem, number = base, 2
-        while stem in taken:
-            stem, number = f"{base}_{number}", number + 1
-        return stem
 
     def _exec(self, code, modname: str, package: str | None = None) -> ModuleType:
         if package is not None:
@@ -645,15 +631,7 @@ class Loader:
             raise LoadError(f"Ошибка в коде модуля: {error!r}") from error
         return pymod
 
-    @staticmethod
-    def _collect(inst: Module, attr: str) -> list[tuple[Any, Callable[..., Awaitable[Any]]]]:
-        found = []
-        for name in dir(type(inst)):
-            func = getattr(type(inst), name, None)
-            info = getattr(func, attr, None)
-            if info is not None:
-                found.append((info, getattr(inst, name)))
-        return found
+    _collect = staticmethod(collect_handlers)
 
     def _register(self, inst: Module) -> None:
         self.modules[inst.name.lower()] = inst
@@ -667,7 +645,6 @@ class Loader:
             self.inline_handlers[info.name] = InlineHandler(info, func, inst)
         for info, func in self._collect(inst, CALLBACK_ATTR):
             self.callback_handlers.append(CallbackHandler(info, func, inst))
-        inst._loops = []
         for info, func in self._collect(inst, LOOP_ATTR):
             task = Loop(func, info, inst)
             setattr(inst, func.__name__, task)  # self.<метод> — управление задачей
@@ -684,11 +661,25 @@ class Loader:
         caller = current_module.get()
         if caller is not None and caller is not user and self.guard.restricted(caller):
             raise LoadError("Библиотеку можно подключить только от имени вызывающего модуля")
+        lock = self._lib_locks.setdefault(url, asyncio.Lock())
+        async with lock:
+            return await self._import_lib(url, user, reload=reload)
+
+    async def _import_lib(self, url: str, user: Module, *, reload: bool) -> Any:
+        registration = self.registration(user)
+        if registration is None or not registration.active:
+            raise LoadError("Модуль больше не загружен")
         restricted = self.guard.restricted(user)
         permissions = user._permissions
         policy = restricted, frozenset(permissions) if restricted and permissions is not None else None
         staged = self._staged_libs.get(url)
+        if staged is not None and not registration.staged:
+            raise LoadError("Библиотека обновляется, повторите запрос после установки")
         source, pin = staged or await self._lib_source(url, refresh=reload)
+        if staged is not self._staged_libs.get(url) and not registration.staged:
+            raise LoadError("Библиотека обновляется, повторите запрос после установки")
+        if not registration.active or self.guard.restricted(user) != restricted:
+            raise LoadError("Модуль или его права изменились во время загрузки библиотеки")
         digest = source_hash(source)
 
         report = scan.scan(source)
@@ -698,21 +689,35 @@ class Loader:
                 f"Если доверяете модулю {user.name}: .security trust {user.name}"
             )
         entry = self.libs.get(url, {}).get(policy)
-        if entry is not None and not reload and entry.digest == digest and entry.pin == pin:
+        if entry is not None and entry.digest == digest and entry.pin == pin:
+            owner = self.registration(entry.owner)
+            if owner is not None and owner.staged and not registration.staged:
+                raise LoadError("Библиотека обновляется, повторите запрос после установки")
             entry.users[id(user)] = user
             return entry.obj
 
         with module_context(user):
-            obj, modname = await self._load_lib(source, url)
-        if staged is None and (
-            self.db.get(LOADER_OWNER, "lib_hashes", {}).get(url) != digest or not self.lib_path(url).is_file()
-        ):
-            self._store_lib(url, source, pin)
-        users = {id(user): user}
+            obj, modname, pending_db = await self._load_lib(source, url, stage=registration.staged)
+        loaded = LoadedLib(obj, modname, {id(user): user}, digest, pin, user, pending_db)
+        try:
+            if not registration.active or self.guard.restricted(user) != restricted:
+                raise LoadError("Модуль или его права изменились во время загрузки библиотеки")
+            if staged is not self._staged_libs.get(url) and not registration.staged:
+                raise LoadError("Библиотека обновляется, повторите запрос после установки")
+            if staged is None and (
+                self.db.get(LOADER_OWNER, "lib_hashes", {}).get(url) != digest or not self.lib_path(url).is_file()
+            ):
+                if registration.staged:
+                    self._staged_libs[url] = (source, pin)
+                else:
+                    self._publish_artifacts({}, lambda: None, {url: (source, pin)}, include_staged=False)
+        except BaseException:
+            await self._dispose_lib(loaded)
+            raise
         if entry is not None:
-            users |= entry.users
+            loaded.users.update(entry.users)
             await self._unload_lib(url, policy)
-        self.libs.setdefault(url, {})[policy] = LoadedLib(obj, modname, users, digest, pin, user)
+        self.libs.setdefault(url, {})[policy] = loaded
         return obj
 
     def lib_cache(self) -> dict[str, str]:
@@ -734,9 +739,9 @@ class Loader:
         path = self.lib_path(url)
         expected = self.db.get(LOADER_OWNER, "lib_hashes", {}).get(url)
         pin = self.lib_pins().get(url)
-        if path.exists() and not refresh:
-            source = path.read_bytes().decode("utf-8")
-            if expected is not None and source_hash(source) != expected:
+        if expected is not None and path.is_file() and not refresh:
+            source = download.decode(path.read_bytes())
+            if source_hash(source) != expected:
                 raise LoadError(f"Хеш кеша библиотеки {url} изменился. Проверьте её через .uplm")
             return source, pin
         if pin is not None and not refresh:
@@ -744,6 +749,8 @@ class Loader:
             if expected is not None and source_hash(source) != expected:
                 raise LoadError(f"Контрольная сумма библиотеки {url} изменилась")
             return source, pin
+        if expected is None and url in self.lib_cache():
+            raise LoadError(f"Нет одобренного SHA-256 библиотеки {url}. Подтвердите обновление через .uplm")
         # Downloaded by commit, like modules: the cached file then matches a known version.
         pinned = await github.pin(url)
         resolved = pinned[0] if pinned else None
@@ -752,26 +759,44 @@ class Loader:
             raise LoadError(f"Версия библиотеки {url} изменилась. Подтвердите обновление через .uplm")
         return source, resolved
 
-    def _store_lib(self, url: str, source: str, pin: str | None, staged: tuple[Module, ...] = ()) -> None:
-        path = self.lib_path(url)
-        cache = self.lib_cache()
-        cache[url] = path.name
-        pins = self.lib_pins()
-        pins.pop(url, None)
-        if pin:
-            pins[url] = pin
+    def _publish_artifacts(
+        self,
+        changes: dict[tuple[str, str], bytes | None],
+        record_modules: Callable[[], None],
+        libraries: dict[str, tuple[str, str | None]],
+        *,
+        include_staged: bool = True,
+    ) -> None:
+        cache, pins = self.lib_cache(), self.lib_pins()
         hashes = self.db.get(LOADER_OWNER, "lib_hashes", {})
-        hashes[url] = source_hash(source)
+        for url, (source, pin) in libraries.items():
+            path = self.lib_path(url)
+            changes["library", path.stem] = source.encode("utf-8")
+            cache[url] = path.name
+            hashes[url] = source_hash(source)
+            pins.pop(url, None)
+            if pin:
+                pins[url] = pin
+        entries = [
+            entry for group in self.libs.values() for entry in group.values() if include_staged and entry.pending_db
+        ]
 
         def record() -> None:
-            self.db.set(LOADER_OWNER, "libs", cache)
-            self.db.set(LOADER_OWNER, "lib_pins", pins)
-            self.db.set(LOADER_OWNER, "lib_hashes", hashes)
-            for inst in staged:
-                inst.db.persist()
+            record_modules()
+            if libraries:
+                self.db.set(LOADER_OWNER, "libs", cache)
+                self.db.set(LOADER_OWNER, "lib_pins", pins)
+                self.db.set(LOADER_OWNER, "lib_hashes", hashes)
+            for entry in entries:
+                assert entry.pending_db is not None
+                entry.pending_db.persist()
 
         with module_context(None):  # служебная запись ядра, хотя библиотеку подключает модуль
-            artifacts.publish(self.modules_dir, self.db, {("library", path.stem): source.encode("utf-8")}, record)
+            artifacts.publish(self.modules_dir, self.db, changes, record)
+        for entry in entries:
+            assert entry.pending_db is not None
+            entry.pending_db.publish()
+            entry.pending_db = None
 
     def lib_users(self, url: str) -> set[str]:
         """Stems of loaded modules that use the library."""
@@ -792,8 +817,13 @@ class Loader:
         stems = sorted(self.lib_users(url))
         previous = {stem: self._sources[stem] for stem in stems if stem in self._sources}
         committed = False
-        staged = []
+        staged: list[Module] = []
         self._staged_libs[url] = (source, pin)
+
+        def record() -> None:
+            for inst in staged:
+                inst.db.persist()
+
         try:
             for stem in stems:
                 await self.unload_stem(stem)
@@ -804,19 +834,20 @@ class Loader:
                 except Exception as e:
                     log.exception("Не удалось перезагрузить модуль %s с новой версией библиотеки", stem)
                     return {stem: str(e) if isinstance(e, LoadError) else repr(e)}
-            self._store_lib(url, source, pin, tuple(staged))
+            self._publish_artifacts({}, record, self._staged_libs)
             committed = True
             for inst in staged:
                 inst.db.publish()
+                self._start_handlers(inst)
             return {}
         finally:
-            self._staged_libs.pop(url, None)
+            self._staged_libs.clear()
             if not committed:
                 for stem in stems:
                     await self.unload_stem(stem)
                 await self._reload_previous(previous)
 
-    async def _load_lib(self, source: str, url: str) -> tuple[Any, str]:
+    async def _load_lib(self, source: str, url: str, *, stage: bool) -> tuple[Any, str, ModuleDB | None]:
         package = None
         base = lib_file_name(url).removesuffix(".py")
         if hikka.is_hikka(source):
@@ -839,37 +870,44 @@ class Loader:
             if isinstance(obj, type) and issubclass(obj, Library) and obj is not Library and obj.__module__ == modname
         ]
         if not classes:
-            return pymod, modname
+            return pymod, modname, None
         if len(classes) > 1:
             sys.modules.pop(modname, None)
             raise LoadError(f"В библиотеке {url} больше одного класса Library")
 
-        lib = classes[0]()
-        lib.client = self.client
-        lib.loader = self
-        lib.db = ModuleDB(self.db, f"lib.{lib.name}")
-        lib.inline = Inline(self, None)
-        lib._bind(self)
         try:
+            lib = classes[0]()
+            db = ModuleDB(self.db, f"lib.{lib.name}", staged=stage)
+            lib.client = self.client
+            lib.loader = self
+            lib.db = db
+            lib.inline = Inline(self, None)
+            lib._bind(self)
             await lib.on_load()
-        except Exception as e:
+        except BaseException as e:
             sys.modules.pop(modname, None)
-            raise LoadError(f"Ошибка при запуске библиотеки {lib.name}: {e!r}") from e
+            if isinstance(e, (Exception, SystemExit)):
+                raise LoadError(f"Ошибка при запуске библиотеки {url}: {e!r}") from e
+            raise
         log.info("Загружена библиотека %s (%s)", lib.name, url)
-        return lib, modname
+        return lib, modname, db if stage else None
 
     async def _unload_lib(self, url: str, policy: tuple[bool, frozenset[str] | None]) -> None:
         entries = self.libs[url]
         entry = entries.pop(policy)
         if not entries:
             del self.libs[url]
-        if isinstance(entry.obj, Library):
-            try:
+        await self._dispose_lib(entry)
+
+    async def _dispose_lib(self, entry: LoadedLib) -> None:
+        try:
+            if isinstance(entry.obj, Library):
                 with module_context(entry.owner):
                     await entry.obj.on_unload()
-            except Exception:
-                log.exception("Ошибка в on_unload библиотеки %s", entry.obj.name)
-        sys.modules.pop(entry.modname, None)
+        except (Exception, SystemExit):
+            log.exception("Ошибка в on_unload библиотеки %s", entry.modname)
+        finally:
+            sys.modules.pop(entry.modname, None)
 
     async def _release_libs(self, stem: str) -> None:
         """Модуль выгружен: библиотеки, которые больше никому не нужны, выгружаются тоже."""
@@ -911,7 +949,7 @@ class Loader:
             try:
                 with module_context(inst):
                     await inst.on_unload()
-            except Exception:
+            except (Exception, SystemExit):
                 log.exception("Ошибка в on_unload модуля %s", inst.name)
             for name, cmd in list(self.commands.items()):
                 if cmd.module is inst:

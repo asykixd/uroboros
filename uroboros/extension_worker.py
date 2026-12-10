@@ -16,7 +16,7 @@ from .extension_source import check_packages
 from .loader import Loader
 from .loops import LOOP_ATTR
 from .types import Module, ModuleConfig
-from .worker_runtime import FLAGS, MESSAGE_FLAGS, REQUEST_LIMIT, RESPONSE_LIMIT, TEXT_LIMIT, frame
+from .worker_runtime import FLAGS, MESSAGE_FLAGS, REQUEST_LIMIT, RESPONSE_LIMIT, TEXT_LIMIT, frame, validate_result
 
 
 class Message:
@@ -132,8 +132,16 @@ async def serve() -> None:
                 response: dict[str, Any] = {"id": request["id"]}
                 try:
                     with contextlib.redirect_stdout(discard), contextlib.redirect_stderr(discard):
-                        response["value"] = await extension.run(request)
-                    data = frame(response, RESPONSE_LIMIT)
+                        # Start loads the initial snapshot before running the lifecycle hook.
+                        op = request["op"]
+                        transaction = (
+                            db.transaction() if op in ("installed", "command", "stop") else contextlib.nullcontext()
+                        )
+                        with transaction:
+                            result = await extension.run(request)
+                            if op != "describe":
+                                validate_result(result, extension.can_reply)
+                            data = frame({**response, "value": result}, RESPONSE_LIMIT)
                 except (Exception, SystemExit) as error:
                     detail = str(error) if isinstance(error, LoadError) else type(error).__name__
                     data = frame({"id": request["id"], "error": detail[:300]}, RESPONSE_LIMIT)

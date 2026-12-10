@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8081
 LOG_LINES = 200
+LOG_REFRESH = 2
 SESSION_LIFETIME = 3600
 HEADERS = {
     **web_access.HEADERS,
@@ -107,14 +108,16 @@ async def _logs() -> str:
     return f"<pre>{_e(chr(10).join(lines))}</pre>"
 
 
-async def render(loader: Loader) -> str:
+async def render(loader: Loader, *, log_html: str | None = None) -> str:
+    if log_html is None:
+        log_html = await _logs()
     uptime = utils.format_duration(time.time() - utils.START_TIME)
     content = (
         f"<h1>Состояние</h1><p>Uroboros {_e(__version__)} · аптайм {_e(uptime)} · модулей {len(loader.modules)}, "
         f"команд {len(loader.commands)}</p>"
         f"<h2>🤖 Inline-бот</h2>{_inline(loader)}"
         f"<h2>📦 Модули</h2>{_modules(loader)}"
-        f"<h2>📝 Последние записи лога</h2>{await _logs()}"
+        f"<h2>📝 Последние записи лога</h2>{log_html}"
     )
     return (
         '<!doctype html><html lang="ru"><head><meta charset="utf-8">'
@@ -129,11 +132,21 @@ async def render(loader: Loader) -> str:
 
 def make_app(loader: Loader, token: str, *, access: web_access.PanelAccess | None = None) -> aioweb.Application:
     session = access or web_access.PanelAccess(token, name="dashboard", session_age=SESSION_LIFETIME, origin=None)
+    log_read: asyncio.Task[str] | None = None
+    log_refresh_at = 0.0
 
     async def show(request: aioweb.Request) -> aioweb.Response:
+        nonlocal log_read, log_refresh_at
         if not session.authenticated(request):
             return session.denied()
-        return aioweb.Response(text=await render(loader), content_type="text/html", headers=HEADERS)
+        now = time.monotonic()
+        if log_read is None or (log_read.done() and now >= log_refresh_at):
+            log_read = asyncio.create_task(_logs())
+            log_refresh_at = now + LOG_REFRESH
+        log_html = await asyncio.shield(log_read)
+        if not session.authenticated(request):
+            return session.denied()
+        return aioweb.Response(text=await render(loader, log_html=log_html), content_type="text/html", headers=HEADERS)
 
     async def renew() -> None:
         while True:
@@ -143,20 +156,22 @@ def make_app(loader: Loader, token: str, *, access: web_access.PanelAccess | Non
             except OSError as error:
                 log.warning("Не удалось обновить файл ссылки на панель: %s", error)
 
-    async def link_lifecycle(app: aioweb.Application):
+    async def lifecycle(_app: aioweb.Application):
         task = asyncio.create_task(renew())
         try:
             yield
         finally:
+            session.end()
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-            session.end()
+            if log_read is not None:
+                await asyncio.gather(log_read, return_exceptions=True)
 
     app = aioweb.Application(client_max_size=16 * 1024)
     app.router.add_get("/", show)
     app.router.add_post("/session", session.exchange)
-    app.cleanup_ctx.append(link_lifecycle)
+    app.cleanup_ctx.append(lifecycle)
     return app
 
 
@@ -169,9 +184,9 @@ async def start(loader: Loader, host: str = DEFAULT_HOST, port: int = DEFAULT_PO
         log.warning("Панель состояния не запущена: %s", error)
         return None
     access = web_access.PanelAccess(token, name="dashboard", session_age=SESSION_LIFETIME, origin=origin)
-    runner = aioweb.AppRunner(make_app(loader, token, access=access), access_log=None)
-    await runner.setup()
+    runner = aioweb.AppRunner(make_app(loader, token, access=access), access_log=None, shutdown_timeout=2)
     try:
+        await runner.setup()
         await aioweb.TCPSite(runner, host, port).start()
         if port == 0 and origin is None:
             url, _ = web_access.panel_url(host, runner.addresses[0][1], "UROBOROS_DASHBOARD_ORIGIN")
@@ -180,6 +195,9 @@ async def start(loader: Loader, host: str = DEFAULT_HOST, port: int = DEFAULT_PO
         await runner.cleanup()
         log.warning("Панель состояния не запущена на %s:%d: %s", host, port, e)
         return None
+    except BaseException:
+        await runner.cleanup()
+        raise
     print(f"Одноразовая ссылка на панель состояния находится в {path}", flush=True)
     log.info("Панель состояния: %s", url)
     return runner

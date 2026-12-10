@@ -1,12 +1,15 @@
 import asyncio
+import hashlib
 import io
 import logging
+import secrets
 import time
 
 from uroboros import ConfigValue, Module, ModuleConfig, backup, command, loop, scan, utils, validators
 
 log = logging.getLogger(__name__)
 MAX_TRACKED = 100
+CONFIRM_TTL = 300
 SENT_KEY = "auto_sent"  # [[chat, message id], ...] of autobackups this bot sent, oldest first
 DELETE_KEY = "auto_pending_delete"
 
@@ -22,6 +25,11 @@ def chat_value(value):
 
 
 chat_value.doc = "me / chat id"  # type: ignore[attr-defined]  # .cfg reads it as the value hint
+
+
+def _inspect(data):
+    archive = backup.parse(data)
+    return archive, {stem: scan.scan(source) for stem, source in archive.modules.items()}
 
 
 class Backup(Module):
@@ -66,7 +74,8 @@ class Backup(Module):
         "foreign_keeps": "🔐 Your access rights and inline bot stay as they are",
         "dangerous_title": "🚨 <b>Backup not restored: dangerous code in modules</b>",
         "foreign_title": "⚠️ <b>This is someone else's backup</b>",
-        "force_hint": "if you trust the backup, reply to the file with <code>{command}</code>",
+        "force_hint": "to apply this preview, reply to the file with <code>{command}</code> within 5 minutes",
+        "confirmation_expired": "❌ <b>Confirmation is missing, expired, or for a different archive</b>",
         "none": "none",
         "restored": "✅ <b>Backup restored</b>",
         "db_keys": "🗄 DB records: <code>{count}</code>",
@@ -79,7 +88,7 @@ class Backup(Module):
         "_cmd_doc_backup": (
             "[auto [часы | off] [сколько хранить]] — бэкап БД и модулей в «Избранное»; auto — по расписанию"
         ),
-        "_cmd_doc_restore": "[-f] (ответом на бэкап) — показать изменения; -f — применить и перезапуститься",
+        "_cmd_doc_restore": "[-f код] (ответом на бэкап) — показать изменения или подтвердить восстановление",
         "_cfg_doc_interval": "Автобэкап раз в столько часов, 0 — выключен",
         "_cfg_doc_chat": "Куда отправлять автобэкап",
         "_cfg_doc_keep": "Сколько последних автобэкапов хранить в чате, 0 — все",
@@ -118,7 +127,8 @@ class Backup(Module):
         "foreign_keeps": "🔐 Права доступа и inline-бот останутся ваши",
         "dangerous_title": "🚨 <b>Бэкап не восстановлен: в модулях опасный код</b>",
         "foreign_title": "⚠️ <b>Это чужой бэкап</b>",
-        "force_hint": "если доверяете бэкапу, ответьте на файл <code>{command}</code>",
+        "force_hint": "для применения ответьте на файл <code>{command}</code> в течение 5 минут",
+        "confirmation_expired": "❌ <b>Подтверждение отсутствует, истекло или выдано для другого архива</b>",
         "none": "нет",
         "restored": "✅ <b>Бэкап восстановлен</b>",
         "db_keys": "🗄 Записей БД: <code>{count}</code>",
@@ -128,6 +138,7 @@ class Backup(Module):
     }
 
     def __init__(self):
+        self._restore_preview = {}
         self.config = ModuleConfig(
             ConfigValue(
                 "interval",
@@ -226,19 +237,20 @@ class Backup(Module):
             sent = await self._send(chat, "auto_title")
         except Exception:
             log.exception("Автобэкап не отправлен в %s", chat)
-            return
-        self.db.set("last_auto", time.time())
-        if getattr(sent, "id", None) is not None:
-            await self._rotate([*self.db.get(SENT_KEY, []), [chat, sent.id]])
+        else:
+            with self.db.raw.transaction():
+                self.db.set("last_auto", time.time())
+                if getattr(sent, "id", None) is not None:
+                    self._rotate([*self.db.get(SENT_KEY, []), [chat, sent.id]])
+        await self._retry_deletions()
 
-    async def _rotate(self, sent):
-        """Deletes autobackups beyond ``keep``: only ones this bot sent, so manual backups stay."""
+    def _rotate(self, sent):
+        """Queue excess automatic backups for deletion."""
         keep = self.config["keep"]
         old, sent = (sent[:-keep], sent[-keep:]) if keep and len(sent) > keep else ([], sent)
         if old:
             self.db.set(DELETE_KEY, [*self.db.get(DELETE_KEY, []), *old][-MAX_TRACKED:])
         self.db.set(SENT_KEY, sent[-MAX_TRACKED:])
-        await self._retry_deletions()
 
     async def _retry_deletions(self):
         if not self.config["keep"]:
@@ -257,8 +269,20 @@ class Backup(Module):
 
     @command("restore", access="owner", emoji="♻️")
     async def restore_cmd(self, message):
-        """[-f] (reply to a backup) — preview the changes; -f — apply and restart"""
-        force = utils.get_args_raw(message).strip() == "-f"
+        """[-f code] (reply to a backup) — preview changes or confirm the restore"""
+        args = utils.get_args(message)
+        actor = self.loader.security.me_id if message.out else message.sender_id
+        requester = (message.chat_id, actor)
+        confirmation = self._restore_preview.get(requester)
+        if args and (
+            len(args) != 2
+            or args[0] != "-f"
+            or confirmation is None
+            or confirmation[0] != args[1]
+            or confirmation[2] <= time.monotonic()
+        ):
+            await utils.answer(message, self.strings("confirmation_expired"))
+            return
         reply = await message.get_reply_message()
         if not reply or not reply.file:
             await utils.answer(message, self.strings("reply_to_zip"))
@@ -269,15 +293,25 @@ class Backup(Module):
 
         await utils.answer(message, self.strings("restoring"))
         with backup.IncomingArchive() as buffer:
-            await reply.download_media(buffer)
+            await asyncio.wait_for(reply.download_media(buffer), timeout=120)
             data = buffer.getvalue()
+        digest = hashlib.sha256(data).digest()
+        if args:
+            # Recheck after the download: another request may have used or replaced this preview.
+            if (
+                self._restore_preview.get(requester) is not confirmation
+                or confirmation[1] != digest
+                or confirmation[2] <= time.monotonic()
+            ):
+                await utils.answer(message, self.strings("confirmation_expired"))
+                return
+            del self._restore_preview[requester]
         # Разбор архива — в потоке, запись — здесь: соединение SQLite привязано к основному потоку.
-        archive = await asyncio.to_thread(backup.parse, data)
-        reports = {stem: scan.scan(source) for stem, source in archive.modules.items()}
+        archive, reports = await asyncio.to_thread(_inspect, data)
         dangerous = {stem: report for stem, report in reports.items() if report.dangerous}
         foreign = archive.is_foreign(self.loader.security.me_id)
         dump = backup.import_settings(archive, self.db.raw)
-        if not force:
+        if not args:
             impact = backup.preview(self.db.raw, self.loader.modules_dir, archive, dump)
             lines = [
                 self.strings("preview_files", count=impact["files_changed"]),
@@ -302,8 +336,15 @@ class Backup(Module):
                 f"🧩 <b>{utils.escape_html(stem)}</b>: {scan.summary(r.dangerous)}" for stem, r in dangerous.items()
             ]
             title = self.strings("dangerous_title" if dangerous else "foreign_title" if foreign else "preview_title")
-            hint = self.strings("force_hint", command=utils.get_prefix(self.db.raw) + "restore -f")
+            code = secrets.token_hex(8)
+            self._restore_preview.pop(requester, None)
+            self._restore_preview[requester] = (code, digest, time.monotonic() + CONFIRM_TTL)
+            while len(self._restore_preview) > MAX_TRACKED:
+                del self._restore_preview[next(iter(self._restore_preview))]
+            hint = self.strings("force_hint", command=utils.get_prefix(self.db.raw) + f"restore -f {code}")
             await utils.answer(message, utils.card(title, lines, hint=hint))
+            return
+        if self.db.raw.frozen:
             return
         backup.save_previous(self.db.raw, self.loader.modules_dir)
         restored = backup.apply(dump, archive.modules, self.db.raw, self.loader.modules_dir)

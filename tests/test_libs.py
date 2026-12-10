@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from uroboros import download
-from uroboros.database import Database
+from uroboros.database import LOADER_OWNER, Database
 from uroboros.loader import Loader, LoadError, source_hash
 
 LIB_URL = "https://example.com/libs/counter.py"
@@ -95,6 +95,43 @@ def test_library_cache_is_rechecked_for_each_consumer(tmp_path, fetched):
     asyncio.run(scenario())
 
 
+def test_unapproved_legacy_library_is_checked_against_source(tmp_path, fetched):
+    async def scenario():
+        db = Database(":memory:")
+        loader = Loader(None, db, tmp_path / "modules")
+        path = loader.lib_path(LIB_URL)
+        path.parent.mkdir(parents=True)
+        path.write_text(PLAIN_LIB, "utf-8")
+        (inst,) = await loader.install(USER.format(name="A", url=LIB_URL), "a")
+        assert inst.lib.hello() == "привет"
+        assert path.read_text("utf-8") == LIB
+        await loader.unload_all()
+        db.close()
+
+    asyncio.run(scenario())
+    assert fetched == [LIB_URL]
+
+
+def test_legacy_library_without_hash_or_pin_needs_approval(tmp_path, fetched):
+    async def scenario():
+        db = Database(":memory:")
+        loader = Loader(None, db, tmp_path / "modules")
+        path = loader.lib_path(LIB_URL)
+        path.parent.mkdir(parents=True)
+        path.write_text(LIB, "utf-8")
+        db.set(LOADER_OWNER, "libs", {LIB_URL: path.name})
+        with pytest.raises(LoadError, match="Нет одобренного SHA-256"):
+            await loader.install(USER.format(name="A", url=LIB_URL), "a")
+        await loader.update_lib(LIB_URL, LIB)
+        (inst,) = await loader.install(USER.format(name="A", url=LIB_URL), "a")
+        assert inst.lib.hello() == "привет"
+        await loader.unload_all()
+        db.close()
+
+    asyncio.run(scenario())
+    assert fetched == []
+
+
 def test_plain_python_library(tmp_path, fetched):
     loader = Loader(None, Database(":memory:"), tmp_path / "modules")
     (inst,) = asyncio.run(loader.install(USER.format(name="A", url="https://example.com/plain.py"), "a"))
@@ -110,6 +147,22 @@ def test_broken_library_fails_module_load(tmp_path, monkeypatch):
     with pytest.raises(LoadError, match="Синтаксическая ошибка в библиотеке"):
         asyncio.run(loader.install(USER.format(name="A", url="https://example.com/bad.py"), "a"))
     assert loader.get_module("a") is None
+
+
+def test_failed_install_keeps_library_cache_and_db_unpublished(tmp_path, monkeypatch):
+    async def fake_download(url):
+        return LIB.replace("type(self).loads += 1", "self.db.set('loaded', True)").encode()
+
+    monkeypatch.setattr(download, "download", fake_download)
+    db = Database(":memory:")
+    loader = Loader(None, db, tmp_path / "modules")
+    source = USER.format(name="A", url=LIB_URL) + "        raise RuntimeError('boom')\n"
+    with pytest.raises(LoadError, match="boom"):
+        asyncio.run(loader.install(source, "a"))
+    assert loader.lib_cache() == {}
+    assert not loader.lib_path(LIB_URL).exists()
+    assert db.get("lib.Counter", "loaded") is None
+    db.close()
 
 
 def test_dangerous_library_needs_trusted_module(tmp_path, monkeypatch):

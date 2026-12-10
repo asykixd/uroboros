@@ -17,16 +17,16 @@ from .worker_runtime import BASE_IMAGE, docker_client, docker_env
 
 INDEX = "https://pypi.org/simple"
 LOCK_LIMIT = 64 * 1024
-PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)==([0-9][A-Za-z0-9_.!+-]*)")
+PIN = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?)==([0-9][A-Za-z0-9_.!+-]*)")
 DIGEST = re.compile(r"--hash=sha256:[0-9a-f]{64}")
 DOCKERFILE = f"""FROM {BASE_IMAGE} AS packages
 USER 0:0
 ENV PIP_CONFIG_FILE=/dev/null
 COPY requirements.lock /tmp/requirements.lock
 RUN python -I -m pip --isolated download --disable-pip-version-check --no-cache-dir \\
-    --index-url {INDEX} --only-binary=:all: --require-hashes -r /tmp/requirements.lock -d /tmp/wheels
+    --index-url {INDEX} --only-binary=:all: --require-hashes --no-deps -r /tmp/requirements.lock -d /tmp/wheels
 RUN --network=none python -I -m pip --isolated install --disable-pip-version-check --no-cache-dir \\
-    --no-index --find-links=/tmp/wheels --only-binary=:all: --require-hashes --no-compile \\
+    --no-index --find-links=/tmp/wheels --only-binary=:all: --require-hashes --no-deps --no-compile \\
     --target=/worker-packages -r /tmp/requirements.lock
 FROM {BASE_IMAGE}
 COPY --from=packages /worker-packages /worker-packages

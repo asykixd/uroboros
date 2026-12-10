@@ -1,4 +1,6 @@
 import asyncio
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -97,6 +99,29 @@ def test_database_roundtrip(tmp_path):
     database.close()
 
 
+@pytest.mark.parametrize("readonly", [False, True])
+def test_database_closes_connection_when_loading_invalid_data(tmp_path, monkeypatch, readonly):
+    path = tmp_path / "invalid.db"
+    with closing(Database(path)) as db:
+        db._conn.execute("INSERT INTO kv VALUES ('test', 'bad', 'invalid JSON')")
+        db._conn.commit()
+
+    connect = sqlite3.connect
+    opened = []
+
+    def track(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", track)
+    with pytest.raises(ValueError):
+        Database(path, readonly=readonly)
+    assert len(opened) == 1
+    with closing(opened[0]) as conn, pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        conn.execute("SELECT 1")
+
+
 def test_module_config(db):
     config = ModuleConfig(
         ConfigValue("n", 5, validator=Integer(minimum=1)),
@@ -152,6 +177,24 @@ def test_reinstall_replaces(loader):
     assert len(loader.watchers) == 1
 
 
+def test_reinstall_from_same_source_can_rename_the_module(loader):
+    origin = "https://example.com/demo.py"
+    run(loader.install(DEMO, origin))
+    (replacement,) = run(loader.install(DEMO.replace("class Demo", "class Renamed"), origin))
+    assert loader.get_module("demo") is None
+    assert loader.get_command("hi").module is replacement
+    assert loader.installed() == {"demo": origin}
+
+
+def test_duplicate_module_names_are_rejected_before_registration(loader):
+    source = DEMO + '\nclass Other(Module):\n    name = "Demo"\n'
+    with pytest.raises(LoadError, match="Demo"):
+        run(loader.install(source, "file:demo.py"))
+    assert loader.modules == {}
+    assert loader.commands == {}
+    assert loader.installed() == {}
+
+
 def test_persisted_modules_load_after_restart(loader, db, tmp_path):
     run(loader.install(DEMO, "a"))
     fresh = Loader(None, db, tmp_path / "modules")
@@ -168,11 +211,17 @@ def test_cannot_replace_builtin(loader):
 
 
 def test_command_conflict(loader):
-    run(loader.install(DEMO, "a"))
+    (demo,) = run(loader.install(DEMO, "a"))
     src = DEMO.replace("class Demo", "class Other")
     with pytest.raises(LoadError, match="уже занята"):
         run(loader.install(src, "b"))
     assert loader.get_module("other") is None
+    (other,) = run(loader.install(src.replace('"hi", aliases=["hello"]', '"other"'), "b"))
+    with pytest.raises(LoadError, match="уже занята"):
+        run(loader.install(DEMO.replace('aliases=["hello"]', 'aliases=["other"]'), "a"))
+    assert loader.get_command("hello").module is demo
+    assert loader.get_command("other").module is other
+    assert loader.installed() == {"demo": "a", "other": "b"}
 
 
 def test_bad_sources(loader):
@@ -324,6 +373,16 @@ def test_failed_install_metadata_commit_restores_source_and_commands(loader, mon
     assert loader.get_command("hi") is not None and loader.get_command("hey") is None
     run(loader.reload_all())
     assert loader.get_command("hi") is not None and loader.get_command("hey") is None
+
+
+def test_failed_batch_does_not_run_a_staged_version_outside_the_transaction(loader):
+    source = DEMO.replace("self.loaded = True", "self.set('loaded', True)")
+    broken = DEMO.replace("self.loaded = True", "raise RuntimeError('boom')")
+    with pytest.raises(LoadError, match="boom"):
+        run(loader.install_many([(source, "a", None), (broken, "b", None)]))
+    assert loader.get_module("demo") is None
+    assert loader.db.get("Demo", "loaded") is None
+    assert loader.installed() == {}
 
 
 def test_module_code_errors_are_load_errors(loader):

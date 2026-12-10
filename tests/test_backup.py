@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import re
 import zipfile
 
 import pytest
@@ -11,6 +12,7 @@ from uroboros.database import LOADER_OWNER, MAIN_OWNER, Database
 from uroboros.loader import Loader
 from uroboros.security import SECURITY_OWNER
 from uroboros.validators import ValidationError
+from uroboros.worker_runtime import WORKER_OWNER
 
 MODULE = "from uroboros import Module\nclass Demo(Module):\n    pass\n"
 
@@ -40,6 +42,8 @@ def test_roundtrip(db, tmp_path):
     (dst_dir / "stale.py").write_text("x = 1", encoding="utf-8")
     target = Database(":memory:")
     target.set("Old", "key", 1)
+    archive = backup.parse(data)
+    assert backup.preview(target, dst_dir, archive, backup.import_settings(archive, target))["files_changed"] == 2
     restored = backup.restore(data, target, dst_dir)
 
     assert restored.modules == ["demo"]
@@ -55,9 +59,29 @@ def test_archive_never_contains_session(db, tmp_path):
     (tmp_path / "uroboros.session").write_text("secret", encoding="utf-8")
     db.set("uroboros.inline", "token", "private-bot-token")
     db.set("Example", "nested", ["private-bot-token"])
+    db.set("Loader", "approved_repos", ["private-repository"])
+    db.set(MAIN_OWNER, "aliases", {"demo": "private-alias"})
     with zipfile.ZipFile(io.BytesIO(backup.create(db, tmp_path / "modules"))) as archive:
         assert archive.namelist() == [backup.MANIFEST, backup.DB_FILE]
-        assert b"private-bot-token" not in archive.read(backup.DB_FILE)
+        dump = archive.read(backup.DB_FILE)
+        for secret in (b"private-bot-token", b"private-repository", b"private-alias"):
+            assert secret not in dump
+
+
+def test_pack_rejects_an_archive_larger_than_the_unpacked_budget(monkeypatch):
+    monkeypatch.setattr(backup, "MAX_ARCHIVE", 500)
+    with pytest.raises(backup.BackupError, match="Архив больше"):
+        backup.pack(({}, {}, {"demo": "x" * 500}))
+
+
+def test_module_source_with_known_secret_requires_encrypted_backup(db, tmp_path):
+    source = MODULE + '\nTOKEN = "known-private-token"\n'
+    asyncio.run(Loader(None, db, tmp_path).install(source, "file:demo.py"))
+    db.set("uroboros.inline", "token", "known-private-token")
+    with pytest.raises(backup.BackupError, match="зашифрованный локальный"):
+        backup.create(db, tmp_path)
+    encrypted = backup.create(db, tmp_path, full=True)
+    assert backup.parse(encrypted, authenticate_at=tmp_path.parent).modules == {"demo": source}
 
 
 @pytest.mark.parametrize(
@@ -68,6 +92,8 @@ def test_archive_never_contains_session(db, tmp_path):
         ({"manifest.json": "{}", "db.json": "{}", "modules/A.py": "x"}, "Лишний файл"),
         ({"manifest.json": "{}", "db.json": "[1]"}, "структура"),
         ({"manifest.json": "{}", "db.json": "{bad"}, "Повреждён"),
+        ({"manifest.json": '{"owner": 1, "owner": 2}', "db.json": "{}"}, "Повреждён"),
+        ({"manifest.json": "{}", "db.json": '{"Example": {"key": 1, "key": 2}}'}, "Повреждён"),
         (
             {"manifest.json": "{}", "db.json": json.dumps({LOADER_OWNER: {"installed": {"gone": "x"}}})},
             "нет файлов модулей",
@@ -85,7 +111,7 @@ def test_not_a_zip(db, tmp_path):
         backup.restore(b"hello", db, tmp_path)
 
 
-def run_restore(loader, data, text=".restore"):
+def run_restore(loader, data, text=".restore", *, chat_id=1):
     class Reply:
         class file:
             size = len(data)
@@ -94,6 +120,7 @@ def run_restore(loader, data, text=".restore"):
             file.write(data)
 
     message = FakeMessage(text)
+    message.chat_id = chat_id
 
     async def get_reply_message():
         return Reply()
@@ -109,6 +136,10 @@ def run_restore(loader, data, text=".restore"):
     return message, restarted
 
 
+def confirm_text(preview):
+    return ".restore -f " + re.search(r"restore -f ([0-9a-f]{16})", preview.edits[-1])[1]
+
+
 def test_restore_command_writes_db_in_main_thread(builtin_loader):
     loader = builtin_loader
     loader.security.me_id = 1
@@ -116,9 +147,23 @@ def test_restore_command_writes_db_in_main_thread(builtin_loader):
     data = backup.create(loader.db, loader.modules_dir, owner=1)
     preview, restarted = run_restore(loader, data)
     assert not restarted and "Предварительный просмотр" in preview.edits[-1]
-    message, restarted = run_restore(loader, data, ".restore -f")
+    command = confirm_text(preview)
+    message, restarted = run_restore(loader, data, command)
     assert message.edits[-1].startswith("✅")
     assert restarted == [message]
+    assert not run_restore(loader, data, command)[1]
+
+
+def test_restore_confirmation_is_bound_to_the_previewer_and_archive(builtin_loader):
+    loader = builtin_loader
+    data = backup.create(loader.db, loader.modules_dir)
+    preview, _ = run_restore(loader, data)
+    confirm = confirm_text(preview)
+    different = backup.create(loader.db, loader.modules_dir, owner=42)
+    assert not run_restore(loader, different, confirm)[1]
+    assert not run_restore(loader, data, confirm, chat_id=2)[1]
+    assert not loader.db.frozen
+    assert run_restore(loader, data, confirm)[1]
 
 
 def test_foreign_backup_needs_confirmation_and_keeps_account_settings(builtin_loader, tmp_path):
@@ -139,7 +184,7 @@ def test_foreign_backup_needs_confirmation_and_keeps_account_settings(builtin_lo
     assert "чужой бэкап" in message.edits[-1] and "<code>2</code>" in message.edits[-1] and not restarted
     assert loader.db.get(MAIN_OWNER, "prefix") is None
 
-    message, restarted = run_restore(loader, data, ".restore -f")
+    message, restarted = run_restore(loader, data, confirm_text(message))
     assert message.edits[-1].startswith("✅") and restarted
     assert loader.db.get(MAIN_OWNER, "prefix") == "!"
     assert loader.db.get(SECURITY_OWNER, "owner") is None and loader.db.get(SECURITY_OWNER, "sudo") == [5]
@@ -169,17 +214,20 @@ def test_import_preserves_local_privileges_even_with_matching_owner(builtin_load
     loader.db.set("Loader", "approved_repos", ["local/repo"])
     asyncio.run(loader.install(MODULE, "file:demo.py"))
     loader.guard.set_trusted("demo", True)
+    loader.db.set(WORKER_OWNER, "demo", {"local": True})
     dump = {
         SECURITY_OWNER: {"sudo": [9]},
         "Loader": {"approved_repos": ["archive/repo"]},
         LOADER_OWNER: {"installed": {"demo": "https://example.org/demo.py"}, "trusted": ["demo"]},
     }
     data = make_zip({"manifest.json": '{"owner": 1}', "db.json": json.dumps(dump), "modules/demo.py": MODULE + "\n"})
-    assert run_restore(loader, data, ".restore -f")[1]
+    preview, _ = run_restore(loader, data)
+    assert run_restore(loader, data, confirm_text(preview))[1]
     assert loader.db.get(SECURITY_OWNER, "sudo") == [5]
     assert loader.db.get("Loader", "approved_repos") == ["local/repo"]
     assert loader.db.get(LOADER_OWNER, "installed") == {"demo": "file:backup/demo.py"}
     assert not loader.guard.trusted()
+    assert loader.db.get(WORKER_OWNER, "demo") is None
 
 
 def test_full_restore_requires_archive_from_same_installation(db, tmp_path):
@@ -197,6 +245,19 @@ def test_full_restore_requires_archive_from_same_installation(db, tmp_path):
     db.set(SECURITY_OWNER, "sudo", [1])
     backup.restore(data, db, src_dir, full=True)
     assert db.get(SECURITY_OWNER, "sudo") == [5]
+
+
+def test_previous_snapshot_preserves_unregistered_and_missing_sources(db, tmp_path):
+    directory = tmp_path / "modules"
+    directory.mkdir()
+    (directory / "local.py").write_bytes(MODULE.encode())
+    db.set(LOADER_OWNER, "installed", {"missing": "file:missing.py"})
+
+    backup.save_previous(db, directory)
+    previous = tmp_path / ".service" / backup.PREVIOUS_ARCHIVE
+    archive = backup.parse(previous.read_bytes(), authenticate_at=tmp_path)
+    assert archive.modules == {"local": MODULE}
+    assert archive.dump[LOADER_OWNER]["installed"] == {"missing": "file:missing.py"}
 
 
 @pytest.mark.parametrize("committed", [False, True])

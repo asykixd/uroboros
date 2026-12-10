@@ -11,7 +11,7 @@ Back up and restore the database and modules
 | Command | Description | Access |
 |---|---|---|
 | 💾 `.backup [auto [hours \| off] [keep]]` | back up the DB and modules to Saved Messages; auto — on a schedule | owners |
-| ♻️ `.restore [-f] (reply to a backup)` | preview the changes; -f — apply and restart | owners |
+| ♻️ `.restore [-f code] (reply to a backup)` | preview changes or confirm the restore | owners |
 
 ## Config
 

@@ -75,6 +75,41 @@ def test_terminal(enabled_eval):
     assert "123" in text and "<code>0</code>" in text
 
 
+def test_eval_and_terminal_share_a_concurrency_limit(enabled_eval, monkeypatch):
+    monkeypatch.setenv("UROBOROS_ENABLE_EVAL", "live")
+
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class Pending(Message):
+            async def get_reply_message(self):
+                entered.set()
+                await release.wait()
+
+        pending = Pending(".e 42")
+        task = asyncio.create_task(enabled_eval.get_command("e").func(pending))
+        await entered.wait()
+        try:
+            message = Message(".t ignored")
+            await enabled_eval.get_command("t").func(message)
+            assert "Уже выполняется" in message.edits[-1]
+        finally:
+            release.set()
+            await task
+        assert "<pre>42</pre>" in pending.edits[-1]
+
+    asyncio.run(scenario())
+
+
+def test_eval_stops_noncooperative_python(enabled_eval, monkeypatch):
+    from conftest import builtin_globals
+
+    monkeypatch.setitem(builtin_globals("eval"), "EXECUTION_TIMEOUT", 1)
+    assert "Истёк срок выполнения" in run(enabled_eval, ".e while True: pass")
+    assert "<pre>42</pre>" in run(enabled_eval, ".e 42")
+
+
 class FakeManager:
     def __init__(self):
         self.ready = False

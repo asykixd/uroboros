@@ -1,93 +1,36 @@
 import asyncio
 import difflib
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-from uroboros import Module, command, download, github, scan, utils
+from uroboros import Module, artifacts, command, download, github, scan, utils
+from uroboros.confirmations import Confirmations
 from uroboros.database import LOADER_OWNER
 from uroboros.errors import InlineError
 from uroboros.loader import LoadError, check_packages, parse_requires, same_module_url, source_hash
+from uroboros.module_plan import DEPENDENCY_TIMEOUT, Candidate, fetch_candidate, resolve_deps
 
 MAX_SIZE = download.MAX_SIZE
+UPDATE_BYTES = 16 * 1024 * 1024
 SEARCH_CACHE = 600
 SEARCH_LIMIT = 30
 DEFAULT_REPOS = ("asykixd/uroboros-modules",)  # official modules: connected until the user removes them
 DIFF_LINES = 40  # diff lines per module
 DIFF_BUDGET = 2500  # diff characters for the whole message: it must fit into 4096 with everything else
-DEPENDENCY_DEPTH = 8
-DEPENDENCY_COUNT = 32
-DEPENDENCY_BYTES = 8 * 1024 * 1024
-DEPENDENCY_TIMEOUT = 60
-
-
-@dataclass
-class Candidate:
-    """A downloaded module that isn't installed yet."""
-
-    source: str
-    origin: str  # where updates come from
-    pin: str | None  # the same version at a specific commit (GitHub)
-    report: scan.Report
-    verified: bool = False  # sha256 matches the repo's manifest.json
-    deps: list["Candidate"] = field(default_factory=list)  # from # requires_module:, deepest first
-
-    @property
-    def everything(self):
-        """Dependencies and the module itself, in install order."""
-        return [*self.deps, self]
-
-
-async def resolve_deps(loader, candidate, strings):
-    """Downloads missing modules from ``# requires_module:`` (and their dependencies); a cycle is an error."""
-    ordered, seen = [], []
-    size = len(candidate.source.encode("utf-8"))
-
-    async def visit(current, path):
-        nonlocal size
-        for url in loader.missing_modules(current.source):
-            if any(same_module_url(url, step) for step in path):
-                raise LoadError(strings("cycle", chain=" → ".join([*path, url])))
-            if any(same_module_url(url, done) for done in seen):
-                continue
-            if len(path) >= DEPENDENCY_DEPTH or len(seen) >= DEPENDENCY_COUNT:
-                raise LoadError("Превышен предел глубины или количества зависимостей")
-            seen.append(url)
-            dep = await fetch_candidate(url)
-            size += len(dep.source.encode("utf-8"))
-            if size > DEPENDENCY_BYTES:
-                raise LoadError("Превышен суммарный размер исходников зависимостей")
-            await visit(dep, [*path, url])
-            ordered.append(dep)
-
-    try:
-        await asyncio.wait_for(visit(candidate, [candidate.origin]), DEPENDENCY_TIMEOUT)
-    except asyncio.TimeoutError as error:
-        raise LoadError("Истёк срок загрузки зависимостей") from error
-    candidate.deps = ordered
-    return candidate
-
-
-async def fetch_candidate(url, data=None):
-    """Downloads a module; from GitHub by a commit link, to know which version is installed.
-
-    If the repo publishes ``manifest.json``, a file that doesn't match its sha256 is refused.
-    """
-    pinned = await github.pin(url)
-    if pinned is not None:
-        data = await download.download(pinned[0])
-    elif data is None:
-        data = await download.download(url)
-    expected = await github.manifest_hash(pinned[0] if pinned else url)
-    if expected is not None:
-        github.verify(data, expected)
-    source = download.decode(data)
-    return Candidate(source, url, pinned[0] if pinned else None, scan.scan(source), expected is not None)
 
 
 def commit_html(pin):
     link = github.commit_link(pin)
     sha = github.split_raw(pin)[1][:7]
     return f'<a href="{link}">{sha}</a>' if link else f"<code>{sha}</code>"
+
+
+def previous_source(path):
+    try:
+        with path.open("rb") as file:
+            return file.read(MAX_SIZE + 1).decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return ""
 
 
 @dataclass
@@ -158,7 +101,7 @@ class Loader(Module):
         "install_hint": "💡 <i>{source}</i>",
         "publisher_unknown": "👤 Publisher identity unverified",
         "commit_unknown": "📍 Source commit not pinned",
-        "first_from_repo": "The first module from the {repo} repo: further ones from it install without asking.",
+        "first_from_repo": "Review this version from the {repo} repository before installing.",
         "not_connected_source": "The source isn't a connected repo.",
         "verified": "🔏 Matches the repo's <code>{manifest}</code>",
         "verified_note": "🔏 <i>The file matches the repo's <code>{manifest}</code></i>",
@@ -166,7 +109,8 @@ class Loader(Module):
         "lib_updated": "✅ {label} — updated ({stat})",
         "lib_broke": "❌ <b>{stem}</b> — didn't start with the new version: {error}",
         "install": "📥 Install",
-        "install_command": "\n📥 Install: <code>{command}</code>",
+        "install_command": "\n📥 Install within 5 minutes: <code>{command}</code>",
+        "confirmation_expired": "❌ <b>Confirmation is missing or expired</b>",
         "installing": "⏳ <b>Installing the module...</b>",
         "not_installed": "❌ <b>Module not installed</b>",
         "loaded": "✅ <b>Module {name} loaded</b>",
@@ -181,7 +125,7 @@ class Loader(Module):
         "updating": "⏳ <b>Updating modules...</b>",
         "update_anyway": "⚠️ Update anyway",
         "update": "🔃 Update",
-        "update_command": "\n🔃 Update: <code>{command}</code>",
+        "update_command": "\n🔃 Update within 5 minutes: <code>{command}</code>",
         "updated_line": "✅ {label} — updated ({stat})",
         "updated_note": ", note: {notes}",
         "not_all_updated": "❌ <b>Not all modules were updated</b>",
@@ -262,7 +206,7 @@ class Loader(Module):
         "install_hint": "💡 <i>{source}</i>",
         "publisher_unknown": "👤 Личность издателя не подтверждена",
         "commit_unknown": "📍 Источник без закреплённого коммита",
-        "first_from_repo": "Первый модуль из репозитория {repo}: следующие из него будут ставиться без вопроса.",
+        "first_from_repo": "Проверьте эту версию из репозитория {repo} перед установкой.",
         "not_connected_source": "Источник не из подключённых репозиториев.",
         "verified": "🔏 Совпадает с <code>{manifest}</code> репозитория",
         "verified_note": "🔏 <i>Файл совпадает с <code>{manifest}</code> репозитория</i>",
@@ -270,7 +214,8 @@ class Loader(Module):
         "lib_updated": "✅ {label} — обновлена ({stat})",
         "lib_broke": "❌ <b>{stem}</b> — не запустился с новой версией: {error}",
         "install": "📥 Установить",
-        "install_command": "\n📥 Установить: <code>{command}</code>",
+        "install_command": "\n📥 Установить в течение 5 минут: <code>{command}</code>",
+        "confirmation_expired": "❌ <b>Подтверждение отсутствует или истекло</b>",
         "installing": "⏳ <b>Устанавливаю модуль...</b>",
         "not_installed": "❌ <b>Модуль не установлен</b>",
         "loaded": "✅ <b>Модуль {name} загружен</b>",
@@ -285,7 +230,7 @@ class Loader(Module):
         "updating": "⏳ <b>Обновляю модули...</b>",
         "update_anyway": "⚠️ Обновить всё равно",
         "update": "🔃 Обновить",
-        "update_command": "\n🔃 Обновить: <code>{command}</code>",
+        "update_command": "\n🔃 Обновить в течение 5 минут: <code>{command}</code>",
         "updated_line": "✅ {label} — обновлён ({stat})",
         "updated_note": ", обратите внимание: {notes}",
         "not_all_updated": "❌ <b>Не все модули обновились</b>",
@@ -325,6 +270,29 @@ class Loader(Module):
     def _prefix(self):
         return utils.get_prefix(self.db.raw)
 
+    def __init__(self):
+        self._confirmations = Confirmations()
+
+    def _confirm_hint(self, message, action, payload, hint):
+        requester = self._confirmations.requester(message, self.loader.security.me_id)
+        code = self._confirmations.issue(action, requester, payload)
+        return self.strings(hint, command=f"{self._prefix()}{action} --confirm {code}")
+
+    async def _confirm_text(self, message, action):
+        args = utils.get_args(message)
+        if not args or args[0] != "--confirm":
+            return False
+        requester = self._confirmations.requester(message, self.loader.security.me_id)
+        payload = self._confirmations.consume(action, requester, args[1]) if len(args) == 2 else None
+        if payload is None:
+            await utils.answer(message, self.strings("confirmation_expired"))
+        elif action == "uplm":
+            await utils.answer(message, self.strings("updating"))
+            await utils.answer(message, await self._apply_updates(*payload))
+        else:
+            await self._install(message, payload, force=True)
+        return True
+
     def _repos(self):
         return self.db.get("repos", list(DEFAULT_REPOS))
 
@@ -342,14 +310,15 @@ class Loader(Module):
         return repo.lower() in approved
 
     def _auto_install(self, candidate):
-        """Installs without asking: from a connected repo the user already approved, and no dangerous code."""
+        """Only the same approved source, commit pin and digest may be reinstalled automatically."""
         repo = self._connected_repo(candidate.origin)
         if not repo or not candidate.pin or not self._approved(repo) or candidate.report.dangerous:
             return False
         hashes = self.db.raw.get(LOADER_OWNER, "hashes", {})
+        pins = self.loader.pins()
         digest = source_hash(candidate.source)
-        return all(
-            hashes.get(stem) == digest
+        return any(
+            hashes.get(stem) == digest and pins.get(stem) == candidate.pin
             for stem, origin in self.loader.installed().items()
             if same_module_url(origin, candidate.origin)
         )
@@ -363,6 +332,8 @@ class Loader(Module):
     @command("dlm", access="owner", emoji="📥")
     async def dlm(self, message):
         """[-f] <link | owner/repo/module | module> — install a module; -f — without confirmation"""
+        if await self._confirm_text(message, "dlm"):
+            return
         force, spec = split_force(utils.get_args_raw(message))
         if not spec:
             await utils.answer(
@@ -384,16 +355,22 @@ class Loader(Module):
             url = spec
 
         await utils.answer(message, self.strings("downloading"))
-        data = None
-        if url is None:
-            url, data = await self._find_in_repos(spec)
-        candidate = await resolve_deps(self.loader, await fetch_candidate(url, data), self.strings)
-        repo = self._connected_repo(url)
+        try:
+            candidate = await asyncio.wait_for(self._plan_remote(spec, url), DEPENDENCY_TIMEOUT)
+        except asyncio.TimeoutError as error:
+            raise LoadError("Истёк срок загрузки расширения и его зависимостей") from error
+        repo = self._connected_repo(candidate.origin)
         # A connected repo is trusted only after the user confirmed one module from it; dependencies too.
         if force or all(self._auto_install(c) for c in candidate.everything):
             await self._install(message, candidate, force=force)
         else:
-            await self._confirm(message, candidate, f"dlm -f {spec}", repo=repo)
+            await self._confirm(message, candidate, "dlm", repo=repo)
+
+    async def _plan_remote(self, spec, url):
+        data = None
+        if url is None:
+            url, data = await self._find_in_repos(spec)
+        return await resolve_deps(self.loader, await fetch_candidate(url, data), self.strings)
 
     async def _find_in_repos(self, name):
         repos = self._repos()
@@ -479,6 +456,8 @@ class Loader(Module):
     @command("lm", access="owner", emoji="📎")
     async def lm(self, message):
         """[-f] (reply to a file or with a file) — install a module from a file; -f — without confirmation"""
+        if await self._confirm_text(message, "lm"):
+            return
         force, _ = split_force(utils.get_args_raw(message))
         reply = await message.get_reply_message()
         file_message = reply if reply and reply.file else message if message.file else None
@@ -487,15 +466,20 @@ class Loader(Module):
             return
         if file_message.file.size and file_message.file.size > MAX_SIZE:
             raise LoadError(self.strings["file_too_big"])
-        source = download.decode(await file_message.download_media(bytes))
+        with download.BoundedFile(MAX_SIZE, LoadError(self.strings["file_too_big"])) as file:
+            try:
+                await asyncio.wait_for(file_message.download_media(file), download.TIMEOUT)
+            except asyncio.TimeoutError as error:
+                raise LoadError("Истёк срок загрузки расширения") from error
+            source = download.decode(file.getvalue())
         origin = f"file:{file_message.file.name or 'module.py'}"
         candidate = await resolve_deps(self.loader, Candidate(source, origin, None, scan.scan(source)), self.strings)
         if force:
             await self._install(message, candidate, force=True)
         else:
-            await self._confirm(message, candidate, "lm -f")
+            await self._confirm(message, candidate, "lm")
 
-    async def _confirm(self, message, candidate, force_hint, repo=None):
+    async def _confirm(self, message, candidate, action, repo=None):
         """Ask before installing: the source isn't a connected repo or the module has dangerous code.
 
         ``repo``: the module comes from this connected repo, but nothing from it was installed before.
@@ -546,7 +530,7 @@ class Loader(Module):
                 return
             except InlineError:
                 pass  # e.g. inline bots are banned in this chat: confirm with a command
-        await utils.answer(message, text + self.strings("install_command", command=self._prefix() + force_hint))
+        await utils.answer(message, text + self._confirm_hint(message, action, candidate, "install_command"))
 
     async def _install_confirmed(self, call, candidate):
         await call.edit(self.strings("installing"), None)
@@ -599,6 +583,8 @@ class Loader(Module):
     @command("uplm", access="owner", emoji="🔃")
     async def uplm(self, message):
         """[-f] [module] — update third-party modules: changes and confirmation first; -f — right away"""
+        if await self._confirm_text(message, "uplm"):
+            return
         force, name = split_force(utils.get_args_raw(message))
         installed = self.loader.installed()
         if name:
@@ -612,26 +598,12 @@ class Loader(Module):
             return
 
         await utils.answer(message, self.strings("checking"))
-        names = {m._stem: m.name for m in self.loader.modules.values()}
-        updates, lines, failed = [], [], False
-        for stem, origin in installed.items():
-            label = utils.Html(f"<b>{utils.escape_html(names.get(stem, stem))}</b>")
-            if not origin.startswith(("http://", "https://")):
-                lines.append(self.strings("from_file", label=label))
-                continue
-            try:
-                candidate = await fetch_candidate(origin)
-            except LoadError as e:
-                failed = True
-                lines.append(self.strings("error_line", label=label, error=e))
-                continue
-            path = self.loader.modules_dir / f"{stem}.py"
-            old = path.read_bytes().decode("utf-8", errors="replace") if path.exists() else ""
-            if old == candidate.source:
-                lines.append(self.strings("unchanged", label=label))
-                continue
-            updates.append(PendingUpdate(label, old, candidate))
-        failed = await self._lib_updates(set(installed) if name else None, updates, lines) or failed
+        try:
+            updates, lines, failed = await asyncio.wait_for(
+                self._collect_updates(installed, bool(name)), DEPENDENCY_TIMEOUT
+            )
+        except asyncio.TimeoutError as error:
+            raise LoadError("Истёк срок проверки обновлений расширений") from error
 
         if not updates:
             title = self.strings("not_all_checked") if failed else self.strings("no_updates")
@@ -653,18 +625,50 @@ class Loader(Module):
                 return
             except InlineError:
                 pass  # e.g. inline bots are banned in this chat: confirm with a command
-        hint = f"{self._prefix()}uplm -f {name}".rstrip()
-        await utils.answer(message, text + self.strings("update_command", command=hint))
+        hint = self._confirm_hint(message, "uplm", (updates, lines, failed), "update_command")
+        await utils.answer(message, text + hint)
 
-    async def _lib_updates(self, stems, updates, lines):
+    async def _collect_updates(self, installed, selected):
+        names = {m._stem: m.name for m in self.loader.modules.values()}
+        hashes = self.db.raw.get(LOADER_OWNER, "hashes", {})
+        updates, lines, failed = [], [], False
+        checked_bytes = 0
+
+        def add_update(update):
+            nonlocal checked_bytes
+            checked_bytes += len(update.old.encode()) + len(update.candidate.source.encode())
+            if checked_bytes > UPDATE_BYTES:
+                raise LoadError("Суммарный размер обновлений слишком большой. Укажите отдельный модуль.")
+            updates.append(update)
+
+        for stem, origin in installed.items():
+            label = utils.Html(f"<b>{utils.escape_html(names.get(stem, stem))}</b>")
+            if not origin.startswith(("http://", "https://")):
+                lines.append(self.strings("from_file", label=label))
+                continue
+            try:
+                candidate = await fetch_candidate(origin)
+            except LoadError as e:
+                failed = True
+                lines.append(self.strings("error_line", label=label, error=e))
+                continue
+            path = artifacts.source_path(self.loader.modules_dir, stem)
+            old = previous_source(path)
+            if old == candidate.source and hashes.get(stem) == source_hash(candidate.source):
+                lines.append(self.strings("unchanged", label=label))
+                continue
+            add_update(PendingUpdate(label, old, candidate))
+        failed = await self._lib_updates(set(installed) if selected else None, add_update, lines) or failed
+        return updates, lines, failed
+
+    async def _lib_updates(self, stems, add_update, lines):
         """Libraries whose new version differs from the cached one; ``stems`` limits them to those modules' libs."""
         failed = False
+        hashes = self.db.raw.get(LOADER_OWNER, "lib_hashes", {})
         for url in sorted(self.loader.lib_cache()):
             if stems is not None and not self.loader.lib_users(url) & stems:
                 continue
             path = self.loader.lib_path(url)
-            if not path.exists():
-                continue
             label = utils.Html(self.strings("lib_label", name=url.rstrip("/").rsplit("/", 1)[-1]))
             try:
                 candidate = await fetch_candidate(url)
@@ -672,11 +676,11 @@ class Loader(Module):
                 failed = True
                 lines.append(self.strings("error_line", label=label, error=e))
                 continue
-            old = path.read_bytes().decode("utf-8", errors="replace")
-            if old == candidate.source:
+            old = previous_source(path)
+            if old == candidate.source and hashes.get(url) == source_hash(candidate.source):
                 lines.append(self.strings("unchanged", label=label))
                 continue
-            updates.append(PendingUpdate(label, old, candidate, lib=True))
+            add_update(PendingUpdate(label, old, candidate, lib=True))
         return failed
 
     async def _uplm_confirmed(self, call, updates, lines, failed):
@@ -684,27 +688,37 @@ class Loader(Module):
         await call.edit(await self._apply_updates(updates, lines, failed), None)
 
     async def _apply_updates(self, updates, lines, failed):
-        """Installs confirmed updates (dangerous code included: the user has seen it)."""
+        """Publish module updates together and refresh each library with its consumers."""
         lines = list(lines)
-        for update in updates:
+        modules = [update for update in updates if not update.lib]
+        if modules:
+            try:
+                await self.loader.install_many(
+                    [(item.candidate.source, item.candidate.origin, item.candidate.pin) for item in modules],
+                    force=True,
+                )
+            except LoadError as error:
+                failed = True
+                labels = utils.Html(", ".join(item.label for item in modules))
+                lines.append(self.strings("error_line", label=labels, error=error))
+            else:
+                for update in modules:
+                    notes = scan.summary(update.report.findings)
+                    lines.append(
+                        self.strings("updated_line", label=utils.Html(update.label), stat=update.stat)
+                        + (self.strings("updated_note", notes=utils.Html(notes)) if notes else "")
+                    )
+        for update in (update for update in updates if update.lib):
             new = update.candidate
             try:
-                if update.lib:
-                    errors = await self.loader.update_lib(new.origin, new.source, new.pin)
-                    failed = failed or bool(errors)
-                    lines.append(self.strings("lib_updated", label=utils.Html(update.label), stat=update.stat))
-                    lines += [self.strings("lib_broke", stem=stem, error=error) for stem, error in errors.items()]
-                    continue
-                await self.loader.install(new.source, new.origin, force=True, pin=new.pin)
+                errors = await self.loader.update_lib(new.origin, new.source, new.pin)
             except LoadError as e:
                 failed = True
                 lines.append(self.strings("error_line", label=utils.Html(update.label), error=e))
-                continue
-            notes = scan.summary(update.candidate.report.findings)
-            lines.append(
-                self.strings("updated_line", label=utils.Html(update.label), stat=update.stat)
-                + (self.strings("updated_note", notes=utils.Html(notes)) if notes else "")
-            )
+            else:
+                failed = failed or bool(errors)
+                lines.append(self.strings("lib_updated", label=utils.Html(update.label), stat=update.stat))
+                lines += [self.strings("lib_broke", stem=stem, error=error) for stem, error in errors.items()]
         title = self.strings("not_all_updated") if failed else self.strings("updated")
         return title + "\n" + utils.quote("\n".join(lines), expandable=len(lines) > 10)
 

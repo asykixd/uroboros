@@ -9,9 +9,19 @@ from uroboros import inline as inline_pkg
 from uroboros.database import Database
 from uroboros.errors import InlineError
 from uroboros.inline import botfather
-from uroboros.inline.manager import FOREIGN, INPUT_MARKER, OWNER, STALE, TOKEN_ENV, InlineManager, TokenRejected
+from uroboros.inline.manager import (
+    FOREIGN,
+    INPUT_MARKER,
+    OWNER,
+    STALE,
+    TOKEN_ENV,
+    UNIT_TTL,
+    InlineManager,
+    TokenRejected,
+)
 from uroboros.inline.types import normalize_buttons
 from uroboros.loader import Loader
+from uroboros.ratelimit import current_module
 
 
 @pytest.fixture
@@ -136,6 +146,30 @@ def test_confirm(env):
     press(env.manager, "Удалить")
     press(env.manager, "✅ Да")
     assert calls == ["removed"] and env.bot.edits()[-1]["text"] == "Удалено"
+
+
+def test_confirmation_cannot_be_reissued_by_editing_the_text(env):
+    calls = []
+
+    async def apply(call):
+        calls.append(True)
+        await call.edit("Готово")
+
+    async def scenario():
+        form = await env.manager.form(
+            FakeMessage(),
+            "x",
+            {"text": "Подтвердить", "callback": apply, "_deadline": float("inf"), "_initiator": OWNER_ID},
+        )
+        key = form.unit.keys[0]
+        query = SimpleNamespace(id="q", data=key, from_user=user(), inline_message_id=form.inline_message_id)
+        await env.manager._on_callback(query)
+        markup = env.bot.edits()[-1]["reply_markup"]
+        assert markup is None
+        await env.manager._on_callback(query)
+        assert calls == [True]
+
+    asyncio.run(scenario())
 
 
 def test_close_deletes_message(env):
@@ -271,6 +305,47 @@ def test_callback_data_presses_do_not_pile_up_units(env):
     stranger = SimpleNamespace(id="cb", data="demo:1", from_user=user(999), inline_message_id="im-s", message=None)
     asyncio.run(env.manager._on_callback(stranger))
     assert len(env.manager._units) == before + 1 and env.bot.answers()[-1] == (FOREIGN, True)
+
+
+def test_raw_callback_routes_each_handler_in_its_own_module_context(env):
+    source = """
+from uroboros import Module, callback_handler
+
+class First(Module):
+    @callback_handler("shared:")
+    async def record(self, call):
+        self.observed = self.context()
+
+class Second(First):
+    pass
+"""
+
+    async def scenario():
+        instances = await env.loader.install(source, "file:shared.py")
+        for inst in instances:
+            inst.context = current_module.get
+        query = SimpleNamespace(id="q", data="shared:1", from_user=user(), inline_message_id="im-shared")
+        await env.manager._on_callback(query)
+        assert [inst.observed for inst in instances] == instances
+
+    asyncio.run(scenario())
+
+
+def test_form_data_button_expires_with_its_form(env):
+    async def scenario():
+        (inst,) = await env.loader.install(MODULE, "file:buttons.py")
+        await inst.buttons(FakeMessage())
+        form = next(iter(env.manager._units.values()))
+        key = form.keys[-1]
+        query = SimpleNamespace(id="q", data=key, from_user=user(), inline_message_id=form.inline_message_id)
+        await env.manager._on_callback(query)
+        assert inst.pressed == ["demo:1"]
+        form.created -= UNIT_TTL
+        await env.manager._on_callback(query)
+        assert inst.pressed == ["demo:1"]
+        assert env.bot.answers()[-1] == (STALE, False)
+
+    asyncio.run(scenario())
 
 
 def test_inline_handler_name_conflict(env):

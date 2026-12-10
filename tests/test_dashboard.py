@@ -58,6 +58,28 @@ def test_inline_states(builtin_loader):
     assert "Работает: @my_bot" in fetch(builtin_loader, "/", authenticated=True)[2]
 
 
+def test_dashboard_reuses_log_tail(builtin_loader, monkeypatch):
+    reads = []
+
+    def tail(limit):
+        reads.append(limit)
+        return None
+
+    monkeypatch.setattr(dashboard.logs, "tail", tail)
+
+    async def scenario():
+        async with TestClient(TestServer(dashboard.make_app(builtin_loader, TOKEN))) as http:
+            origin = str(http.make_url("/")).rstrip("/")
+            auth = await http.post("/session", data={"key": TOKEN}, headers={"Origin": origin}, allow_redirects=False)
+            assert auth.status == 303
+            responses = await asyncio.gather(*(http.get("/") for _ in range(5)))
+            for response in responses:
+                assert response.status == 200 and "Логи в файл не пишутся" in await response.text()
+
+    asyncio.run(scenario())
+    assert reads == [dashboard.LOG_LINES]
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

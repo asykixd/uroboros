@@ -45,7 +45,8 @@ def test_dependency_wheels_are_local_and_validated_before_rollback(tmp_path, mon
     digest = update_dependencies.prepare(tmp_path)
     target = updater.Rollback("git", "a" * 40, dependencies=digest)
     monkeypatch.setattr(healthcheck, "_git_output", lambda *args: target.ref)
-    _, install = healthcheck.rollback_steps(tmp_path, target)
+    install, reset = healthcheck.rollback_steps(tmp_path, target)
+    assert reset[-3:] == ("reset", "--keep", target.ref)
     assert "--no-index" in install and "--no-deps" in install
     assert sorted(Path(argument).name for argument in install[-2:]) == sorted(names)
     with zipfile.ZipFile(install[-1]) as wheel:
